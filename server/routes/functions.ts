@@ -25,7 +25,7 @@ const createFunctionSchema = z.object({
   name: z.string().trim().min(2, 'Function name is required').max(80),
   description: z.string().trim().max(300).optional().default(''),
   type: z.enum(['filter', 'pipe', 'action']),
-  pythonCode: z.string().trim().min(10, 'Python code is required').max(20000),
+  pythonCode: z.string().trim().min(10, 'Python code is required').max(100000),
   valves: z.record(z.string(), z.unknown()).optional().default({}),
   isGlobal: z.boolean().optional().default(false),
   enabled: z.boolean().optional().default(true),
@@ -34,7 +34,7 @@ const createFunctionSchema = z.object({
 const updateFunctionSchema = z.object({
   name: z.string().trim().min(2).max(80).optional(),
   description: z.string().trim().max(300).optional(),
-  pythonCode: z.string().trim().min(10).max(20000).optional(),
+  pythonCode: z.string().trim().min(10).max(100000).optional(),
   valves: z.record(z.string(), z.unknown()).optional(),
   isGlobal: z.boolean().optional(),
   enabled: z.boolean().optional(),

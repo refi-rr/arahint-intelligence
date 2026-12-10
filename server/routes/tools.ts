@@ -48,7 +48,7 @@ const createPythonToolSchema = z.object({
     .regex(/^[a-zA-Z][a-zA-Z0-9_]{1,48}$/, 'Tool name must be snake_case or camelCase identifier')
     .optional(),
   description: z.string().trim().max(400).optional(),
-  pythonCode: z.string().min(10, 'Python tool source code is required').max(20000),
+  pythonCode: z.string().min(10, 'Python tool source code is required').max(100000),
   pythonEntrypoint: z.string().trim().optional(),
   enabled: z.boolean().optional().default(true),
 });
@@ -62,7 +62,7 @@ const updateToolSchema = z.object({
   description: z.string().trim().min(5).max(400).optional(),
   webhookUrl: z.string().trim().url().optional(),
   webhookMethod: z.enum(['POST', 'GET']).optional(),
-  pythonCode: z.string().min(10).max(20000).optional(),
+  pythonCode: z.string().min(10).max(100000).optional(),
   pythonEntrypoint: z.string().trim().optional(),
   parameters: paramSchema.optional(),
   enabled: z.boolean().optional(),
@@ -71,6 +71,29 @@ const updateToolSchema = z.object({
 toolsRouter.get('/', requireAuth(), (_req, res) => {
   const tools = listAllTools();
   res.json({ tools });
+});
+
+toolsRouter.post('/inspect-python', requireAuth(), requireAdmin, (req, res) => {
+  const schema = z.object({
+    pythonCode: z.string().min(10, 'Python tool source code is required').max(100000),
+    pythonEntrypoint: z.string().trim().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid Python source.' });
+    return;
+  }
+  try {
+    const inspected = parseOpenWebUIPythonTool(
+      parsed.data.pythonCode,
+      parsed.data.pythonEntrypoint
+    );
+    res.json(inspected);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to parse OpenWebUI Python tool.',
+    });
+  }
 });
 
 // Admin-only: Create either an OpenWebUI Python `class Tools:` script or an HTTPS Webhook tool

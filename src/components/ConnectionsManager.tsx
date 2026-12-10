@@ -134,6 +134,9 @@ export const ConnectionsManager: React.FC<ConnectionsManagerProps> = ({
   const [testMessages, setTestMessages] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [pageError, setPageError] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverStatus, setDiscoverStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [detectedModels, setDetectedModels] = useState<string[]>([]);
 
   const openAddModal = () => {
     setEditingProvider(null);
@@ -144,6 +147,8 @@ export const ConnectionsManager: React.FC<ConnectionsManagerProps> = ({
     setModelsCsv('gpt-4o-mini, gpt-4o');
     setQuickModelInput('');
     setModalError(null);
+    setDiscoverStatus(null);
+    setDetectedModels([]);
     setShowModal(true);
   };
 
@@ -156,6 +161,8 @@ export const ConnectionsManager: React.FC<ConnectionsManagerProps> = ({
     setModelsCsv(provider.models.join(', '));
     setQuickModelInput('');
     setModalError(null);
+    setDiscoverStatus(null);
+    setDetectedModels([]);
     setShowModal(true);
   };
 
@@ -165,6 +172,52 @@ export const ConnectionsManager: React.FC<ConnectionsManagerProps> = ({
     setBaseUrl(preset.baseUrl);
     setModelsCsv(preset.models);
     setModalError(null);
+    setDiscoverStatus(null);
+    setDetectedModels([]);
+  };
+
+  const handleDiscoverInModal = async () => {
+    setDiscovering(true);
+    setDiscoverStatus(null);
+    setModalError(null);
+    try {
+      const res = await api.discoverModels({
+        type: editingProvider ? editingProvider.type : type,
+        baseUrl: baseUrl.trim(),
+        apiKey: apiKey.trim(),
+        providerId: editingProvider?.id,
+      });
+      setDiscoverStatus({ ok: res.ok, text: res.message });
+      if (res.ok && res.models.length > 0) {
+        setDetectedModels(res.models);
+        // When creating a new provider or replacing default preset models, auto-populate detected models
+        const currentList = parseModelList(modelsCsv);
+        const isDefaultPreset =
+          !editingProvider &&
+          (currentList.length === 0 ||
+            currentList.join(', ') === 'gpt-4o-mini, gpt-4o' ||
+            PROVIDER_PRESETS.some((p) => p.models === modelsCsv));
+        if (isDefaultPreset) {
+          setModelsCsv(res.models.slice(0, 30).join(', '));
+        }
+      }
+    } catch (err) {
+      setDiscoverStatus({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Unable to detect models from endpoint.',
+      });
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const handleToggleDetectedModel = (modelId: string) => {
+    const current = parseModelList(modelsCsv);
+    if (current.includes(modelId)) {
+      setModelsCsv(current.filter((m) => m !== modelId).join(', '));
+    } else {
+      setModelsCsv([...current, modelId].join(', '));
+    }
   };
 
   const handleAppendQuickModel = () => {
@@ -555,12 +608,72 @@ export const ConnectionsManager: React.FC<ConnectionsManagerProps> = ({
               )}
 
               <div className="space-y-2">
-                <label
-                  htmlFor="prov-models"
-                  className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
-                >
-                  Model IDs (comma or newline separated)
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="prov-models"
+                    className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
+                  >
+                    Model IDs (comma or newline separated)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleDiscoverInModal()}
+                    disabled={discovering || (!isEditingBuiltIn && !baseUrl.trim())}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-2.5 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${discovering ? 'animate-spin' : ''}`} />
+                    <span>{discovering ? 'Detecting...' : 'Auto-Detect Models'}</span>
+                  </button>
+                </div>
+
+                {discoverStatus && (
+                  <p
+                    className={`text-[11px] ${
+                      discoverStatus.ok
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-amber-700 dark:text-amber-400'
+                    }`}
+                  >
+                    {discoverStatus.text}
+                  </p>
+                )}
+
+                {detectedModels.length > 0 && (
+                  <div className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-slate-600 dark:text-zinc-300">
+                        Detected from endpoint ({detectedModels.length}) — click to toggle:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setModelsCsv(detectedModels.join(', '))}
+                        className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                      >
+                        Use All Detected
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                      {detectedModels.map((m) => {
+                        const selected = parsedModelPreview.includes(m);
+                        return (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => handleToggleDetectedModel(m)}
+                            className={`rounded-md border px-2 py-0.5 text-[11px] font-mono cursor-pointer transition-colors ${
+                              selected
+                                ? 'border-blue-600 bg-blue-600 text-white'
+                                : 'border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            {selected ? `✓ ${m}` : `+ ${m}`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <textarea
                   id="prov-models"
                   rows={3}

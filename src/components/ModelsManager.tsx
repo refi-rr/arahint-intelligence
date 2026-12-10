@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, Layers, Lock, Pencil, Plus, Server, Trash2, Users, Wrench, X } from 'lucide-react';
+import { BookOpen, Layers, Lock, Pencil, Plus, RefreshCw, Server, Trash2, Users, Wrench, X } from 'lucide-react';
 import { api } from '../services/api';
 import { PROVIDER_PRESETS, type ProviderPreset } from './ConnectionsManager';
 import type {
@@ -101,6 +101,10 @@ export const ModelsManager: React.FC<ModelsManagerProps> = ({
   const [newProvUrl, setNewProvUrl] = useState('https://api.openai.com/v1');
   const [newProvKey, setNewProvKey] = useState('');
   const [newProvModels, setNewProvModels] = useState('gpt-4o-mini, gpt-4o');
+  // Live model auto-detection in Add Model / Provider modal
+  const [discoveringModels, setDiscoveringModels] = useState(false);
+  const [discoverNotice, setDiscoverNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [discoveredList, setDiscoveredList] = useState<string[]>([]);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -168,6 +172,8 @@ export const ModelsManager: React.FC<ModelsManagerProps> = ({
   const openAddModelModal = (tab: 'existing' | 'new-provider' = 'existing', preselectId?: string) => {
     setAddModelTab(tab);
     setAddModelError(null);
+    setDiscoverNotice(null);
+    setDiscoveredList([]);
     setTargetProviderId(preselectId || orderedProviders[0]?.id || '');
     setNewModelsCsv('');
     setNewProvName('');
@@ -184,6 +190,70 @@ export const ModelsManager: React.FC<ModelsManagerProps> = ({
     setNewProvUrl(preset.baseUrl);
     setNewProvModels(preset.models);
     setAddModelError(null);
+    setDiscoverNotice(null);
+    setDiscoveredList([]);
+  };
+
+  const handleAutoDetectModels = async () => {
+    setDiscoveringModels(true);
+    setDiscoverNotice(null);
+    setAddModelError(null);
+    try {
+      if (addModelTab === 'existing') {
+        const chosen = providers.find((p) => p.id === targetProviderId);
+        if (!chosen) {
+          setDiscoverNotice({ ok: false, text: 'Select an AI provider first.' });
+          return;
+        }
+        const res = await api.discoverModels({
+          type: chosen.type,
+          baseUrl: chosen.baseUrl,
+          providerId: chosen.id,
+        });
+        setDiscoverNotice({ ok: res.ok, text: res.message });
+        if (res.ok && res.models.length > 0) {
+          setDiscoveredList(res.models);
+          const unadded = res.models.filter((m) => !chosen.models.includes(m));
+          if (!newModelsCsv.trim()) {
+            setNewModelsCsv((unadded.length > 0 ? unadded : res.models).slice(0, 25).join(', '));
+          }
+        }
+      } else {
+        const res = await api.discoverModels({
+          type: newProvType,
+          baseUrl: newProvUrl.trim(),
+          apiKey: newProvKey.trim(),
+        });
+        setDiscoverNotice({ ok: res.ok, text: res.message });
+        if (res.ok && res.models.length > 0) {
+          setDiscoveredList(res.models);
+          const current = parseModelList(newProvModels);
+          const isDefaultPreset =
+            current.length === 0 ||
+            current.join(', ') === 'gpt-4o-mini, gpt-4o' ||
+            PROVIDER_PRESETS.some((p) => p.models === newProvModels);
+          if (isDefaultPreset) {
+            setNewProvModels(res.models.slice(0, 30).join(', '));
+          }
+        }
+      }
+    } catch (err) {
+      setDiscoverNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Unable to detect models from endpoint.',
+      });
+    } finally {
+      setDiscoveringModels(false);
+    }
+  };
+
+  const toggleDetectedIntoCsv = (modelId: string, currentCsv: string, setter: (v: string) => void) => {
+    const list = parseModelList(currentCsv);
+    if (list.includes(modelId)) {
+      setter(list.filter((m) => m !== modelId).join(', '));
+    } else {
+      setter([...list, modelId].join(', '));
+    }
   };
 
   const toggleItem = (list: string[], id: string, setter: (v: string[]) => void) => {
@@ -664,6 +734,8 @@ export const ModelsManager: React.FC<ModelsManagerProps> = ({
                 onClick={() => {
                   setAddModelTab('existing');
                   setAddModelError(null);
+                  setDiscoverNotice(null);
+                  setDiscoveredList([]);
                 }}
                 className={`rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer ${
                   addModelTab === 'existing'
@@ -678,6 +750,8 @@ export const ModelsManager: React.FC<ModelsManagerProps> = ({
                 onClick={() => {
                   setAddModelTab('new-provider');
                   setAddModelError(null);
+                  setDiscoverNotice(null);
+                  setDiscoveredList([]);
                 }}
                 className={`rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer ${
                   addModelTab === 'new-provider'
@@ -711,7 +785,11 @@ export const ModelsManager: React.FC<ModelsManagerProps> = ({
                     <select
                       id="add-model-provider"
                       value={targetProviderId}
-                      onChange={(e) => setTargetProviderId(e.target.value)}
+                      onChange={(e) => {
+                        setTargetProviderId(e.target.value);
+                        setDiscoverNotice(null);
+                        setDiscoveredList([]);
+                      }}
                       className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
                     >
                       {orderedProviders.map((p) => (
@@ -722,13 +800,73 @@ export const ModelsManager: React.FC<ModelsManagerProps> = ({
                     </select>
                   </div>
 
-                  <div>
-                    <label
-                      htmlFor="add-model-ids"
-                      className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
-                    >
-                      New Model ID(s) (comma or newline separated)
-                    </label>
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="add-model-ids"
+                        className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
+                      >
+                        New Model ID(s) (comma or newline separated)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => void handleAutoDetectModels()}
+                        disabled={discoveringModels || !targetProviderId}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-2.5 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${discoveringModels ? 'animate-spin' : ''}`} />
+                        <span>{discoveringModels ? 'Detecting...' : 'Auto-Detect Models'}</span>
+                      </button>
+                    </div>
+
+                    {discoverNotice && (
+                      <p
+                        className={`text-[11px] ${
+                          discoverNotice.ok
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {discoverNotice.text}
+                      </p>
+                    )}
+
+                    {discoveredList.length > 0 && (
+                      <div className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 p-2.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-slate-600 dark:text-zinc-300">
+                            Available on provider ({discoveredList.length}) — click to select:
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setNewModelsCsv(discoveredList.join(', '))}
+                            className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                          >
+                            Select All
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                          {discoveredList.map((m) => {
+                            const selected = parseModelList(newModelsCsv).includes(m);
+                            return (
+                              <button
+                                key={m}
+                                type="button"
+                                onClick={() => toggleDetectedIntoCsv(m, newModelsCsv, setNewModelsCsv)}
+                                className={`rounded-md border px-2 py-0.5 text-[11px] font-mono cursor-pointer ${
+                                  selected
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : 'border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-300'
+                                }`}
+                              >
+                                {selected ? `✓ ${m}` : `+ ${m}`}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     <textarea
                       id="add-model-ids"
                       rows={3}
@@ -838,13 +976,73 @@ export const ModelsManager: React.FC<ModelsManagerProps> = ({
                     </div>
                   )}
 
-                  <div>
-                    <label
-                      htmlFor="quick-prov-models"
-                      className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
-                    >
-                      Model IDs (comma or newline separated)
-                    </label>
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="quick-prov-models"
+                        className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
+                      >
+                        Model IDs (comma or newline separated)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => void handleAutoDetectModels()}
+                        disabled={discoveringModels || !newProvUrl.trim()}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-2.5 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${discoveringModels ? 'animate-spin' : ''}`} />
+                        <span>{discoveringModels ? 'Detecting...' : 'Auto-Detect Models'}</span>
+                      </button>
+                    </div>
+
+                    {discoverNotice && (
+                      <p
+                        className={`text-[11px] ${
+                          discoverNotice.ok
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {discoverNotice.text}
+                      </p>
+                    )}
+
+                    {discoveredList.length > 0 && (
+                      <div className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 p-2.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-slate-600 dark:text-zinc-300">
+                            Detected from endpoint ({discoveredList.length}) — click to toggle:
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setNewProvModels(discoveredList.join(', '))}
+                            className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                          >
+                            Use All Detected
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                          {discoveredList.map((m) => {
+                            const selected = parseModelList(newProvModels).includes(m);
+                            return (
+                              <button
+                                key={m}
+                                type="button"
+                                onClick={() => toggleDetectedIntoCsv(m, newProvModels, setNewProvModels)}
+                                className={`rounded-md border px-2 py-0.5 text-[11px] font-mono cursor-pointer ${
+                                  selected
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : 'border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-300'
+                                }`}
+                              >
+                                {selected ? `✓ ${m}` : `+ ${m}`}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     <textarea
                       id="quick-prov-models"
                       rows={2}

@@ -894,7 +894,7 @@ export const ExtensionsManager: React.FC<ExtensionsManagerProps> = ({
 
               <div>
                 <label htmlFor="fn-code" className="block text-xs font-medium mb-1">
-                  Python 3 Source (isolated host sandbox — safe stdlib only)
+                  Python 3 Source (OpenWebUI compatible: Valves, pydantic, typing, async def, requests)
                 </label>
                 <textarea
                   id="fn-code"

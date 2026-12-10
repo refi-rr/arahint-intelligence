@@ -350,6 +350,17 @@ export const api = {
       { method: 'POST' }
     ),
 
+  discoverModels: (payload: {
+    type: Exclude<ProviderType, 'gemini-builtin'> | 'gemini-builtin';
+    baseUrl?: string;
+    apiKey?: string;
+    providerId?: string;
+  }) =>
+    request<{ ok: boolean; models: string[]; message: string }>('/api/providers/discover', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   deleteProvider: (id: string) =>
     request<{ ok: boolean }>(`/api/providers/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -507,6 +518,18 @@ export const api = {
 
   // Tools (Python & Webhook)
   listTools: () => request<{ tools: ToolDefinition[] }>('/api/tools'),
+
+  inspectPythonTool: (payload: { pythonCode: string; pythonEntrypoint?: string }) =>
+    request<{
+      entrypoint: string;
+      availableEntrypoints: string[];
+      description: string;
+      parameters: ToolParametersSchema;
+      hasValves: boolean;
+    }>('/api/tools/inspect-python', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   createWebhookTool: (payload: {
     name: string;

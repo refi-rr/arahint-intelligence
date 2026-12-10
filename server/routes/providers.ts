@@ -67,6 +67,78 @@ providersRouter.get('/', requireAuth('models:read'), (_req, res) => {
   res.json({ providers });
 });
 
+const discoverModelsSchema = z.object({
+  type: z.enum(['openai-compatible', 'ollama', 'anthropic', 'gemini', 'gemini-builtin']),
+  baseUrl: z.string().trim().max(300).optional().default(''),
+  apiKey: z.string().max(400).optional().default(''),
+  providerId: z.string().trim().optional(),
+});
+
+// Admin-only: Auto-detect available models from an endpoint URL (before or after saving)
+providersRouter.post('/discover', requireAuth(), requireAdmin, async (req, res) => {
+  const parsed = discoverModelsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid discovery input.' });
+    return;
+  }
+
+  const existing = parsed.data.providerId ? getProviderByIdAny(parsed.data.providerId) : null;
+  const effectiveType = existing ? existing.type : parsed.data.type;
+
+  if (effectiveType === 'gemini-builtin') {
+    const result = await discoverProviderModels(
+      existing || {
+        type: 'gemini-builtin',
+        baseUrl: '',
+        apiKey: '',
+        models: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+      }
+    );
+    res.json(result);
+    return;
+  }
+
+  const rawBaseUrl =
+    parsed.data.baseUrl ||
+    existing?.baseUrl ||
+    (effectiveType === 'gemini'
+      ? 'https://generativelanguage.googleapis.com'
+      : effectiveType === 'anthropic'
+        ? 'https://api.anthropic.com'
+        : effectiveType === 'ollama'
+          ? 'http://127.0.0.1:11434'
+          : '');
+
+  const normalizedUrl = normalizeProviderBaseUrl(rawBaseUrl);
+  if (!normalizedUrl) {
+    res.status(400).json({ error: 'Enter a valid Base Endpoint URL to detect models.' });
+    return;
+  }
+
+  try {
+    validateSafeExternalUrl(normalizedUrl, {
+      allowLocalhostForOllama:
+        effectiveType === 'ollama' ||
+        effectiveType === 'openai-compatible' ||
+        effectiveType === 'anthropic',
+      requireHttps: effectiveType === 'gemini',
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid provider URL.' });
+    return;
+  }
+
+  const effectiveKey = parsed.data.apiKey.trim() || existing?.apiKey || '';
+  const result = await discoverProviderModels({
+    type: effectiveType,
+    baseUrl: normalizedUrl,
+    apiKey: effectiveKey,
+    models: existing?.models || [],
+  });
+
+  res.json(result);
+});
+
 providersRouter.post('/', requireAuth(), requireAdmin, (req, res) => {
   const parsed = createProviderSchema.safeParse(req.body);
   if (!parsed.success) {

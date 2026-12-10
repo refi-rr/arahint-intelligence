@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { PYTHON_OPENWEBUI_SHIM } from './pythonSandboxShim.ts';
+import { MAX_PYTHON_SOURCE_LENGTH, stripPythonCommentsAndStrings } from './pythonToolEngine.ts';
 
 export type FunctionType = 'filter' | 'pipe' | 'action';
 
@@ -12,16 +14,15 @@ export interface ParsedPythonFunctionMeta {
 const BLOCKED_FUNCTION_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   {
     pattern:
-      /\b(import|from)\s+(os|subprocess|sys|socket|shutil|ctypes|importlib|pty|pathlib|http|urllib\.request|multiprocessing|signal|builtins)\b/,
-    reason: 'Restricted system or network module import is not permitted in Python functions.',
+      /\b(?:import|from)\s+(?:subprocess|socket|shutil|ctypes|importlib|pty|pathlib|multiprocessing|signal|builtins|resource|fcntl|termios|pickle|marshal)\b/,
+    reason: 'Restricted low-level system module import is not permitted in Python functions.',
   },
   {
-    pattern:
-      /\b(__import__|eval|exec|compile|open|breakpoint|globals|locals|getattr|setattr|delattr)\s*\(/,
+    pattern: /\b(__import__|eval|exec|compile|open|breakpoint|globals|locals|delattr)\s*\(/,
     reason: 'Restricted builtin call is not permitted in Python functions.',
   },
   {
-    pattern: /__subclasses__|__builtins__|__class__|__mro__|__globals__/,
+    pattern: /__subclasses__|__builtins__|__class__|__mro__|__globals__|__code__|__closure__/,
     reason: 'Dunder reflection attributes are blocked in Python functions.',
   },
 ];
@@ -29,9 +30,12 @@ const BLOCKED_FUNCTION_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
 export function validatePythonFunctionSource(source: string): { ok: boolean; error?: string } {
   const trimmed = source.trim();
   if (!trimmed) return { ok: false, error: 'Python function code cannot be empty.' };
-  if (trimmed.length > 20000) return { ok: false, error: 'Python function exceeds 20KB limit.' };
+  if (trimmed.length > MAX_PYTHON_SOURCE_LENGTH) {
+    return { ok: false, error: 'Python function exceeds 100KB limit.' };
+  }
+  const codeOnly = stripPythonCommentsAndStrings(source);
   for (const rule of BLOCKED_FUNCTION_PATTERNS) {
-    if (rule.pattern.test(trimmed)) {
+    if (rule.pattern.test(codeOnly)) {
       return { ok: false, error: rule.reason };
     }
   }
@@ -39,10 +43,10 @@ export function validatePythonFunctionSource(source: string): { ok: boolean; err
 }
 
 /**
- * Parses OpenWebUI-style Python Functions:
- * - class Filter: with inlet(self, body, user=None) / outlet(self, body, user=None)
- * - class Pipe: with pipe(self, body, user=None)
- * - class Action: with action(self, body, user=None)
+ * Parses OpenWebUI-style Python Functions (both sync and async defs):
+ * - class Filter: with inlet(self, body, __user__=None) / outlet(self, body, __user__=None)
+ * - class Pipe: with pipe(self, body, __user__=None)
+ * - class Action: with action(self, body, __user__=None)
  */
 export function parseOpenWebUIPythonFunction(
   source: string,
@@ -53,7 +57,8 @@ export function parseOpenWebUIPythonFunction(
     throw new Error(validation.error || 'Unsafe Python function source.');
   }
 
-  const classMatch = source.match(/class\s+(Filter|Pipe|Action)\s*(?:\([^)]*\))?\s*:/);
+  const codeOnly = stripPythonCommentsAndStrings(source);
+  const classMatch = codeOnly.match(/\bclass\s+(Filter|Pipe|Action)\s*(?:\([^)]*\))?\s*:/);
   if (!classMatch) {
     throw new Error(
       'OpenWebUI Python functions must define "class Filter:", "class Pipe:", or "class Action:".'
@@ -69,21 +74,27 @@ export function parseOpenWebUIPythonFunction(
     );
   }
 
-  const methodMatches = [...source.matchAll(/def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g)].map(
+  const methodMatches = [...codeOnly.matchAll(/(?:async\s+)?def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g)].map(
     (m) => m[1]
   );
 
   if (detectedType === 'filter' && !methodMatches.includes('inlet') && !methodMatches.includes('outlet')) {
-    throw new Error('Filter function must define at least "def inlet(self, body, user=None):" or "def outlet(self, body, user=None):".');
+    throw new Error(
+      'Filter function must define at least "def inlet(self, body, ...):" or "def outlet(self, body, ...):".'
+    );
   }
   if (detectedType === 'pipe' && !methodMatches.includes('pipe')) {
-    throw new Error('Pipe function must define "def pipe(self, body, user=None):".');
+    throw new Error('Pipe function must define "def pipe(self, body, ...):" or "async def pipe(...)".');
   }
   if (detectedType === 'action' && !methodMatches.includes('action')) {
-    throw new Error('Action function must define "def action(self, body, user=None):".');
+    throw new Error(
+      'Action function must define "def action(self, body, ...):" or "async def action(...)".'
+    );
   }
 
-  const docMatch = source.match(/class\s+(?:Filter|Pipe|Action)[^:]*:\s*\n\s*(?:"""([\s\S]*?)"""|'''([\s\S]*?)''')/);
+  const docMatch = source.match(
+    /class\s+(?:Filter|Pipe|Action)[^:]*:\s*\n\s*(?:"""([\s\S]*?)"""|'''([\s\S]*?)''')/
+  );
   const description = (docMatch?.[1] || docMatch?.[2] || '').trim().replace(/\s+/g, ' ');
 
   return {
@@ -95,32 +106,7 @@ export function parseOpenWebUIPythonFunction(
 }
 
 const FUNCTION_RUNNER_SCRIPT = `
-import sys, json, inspect, math, statistics, re, datetime, decimal, fractions, collections, itertools, functools, string, textwrap, hashlib, base64, urllib.parse
-
-ALLOWED_MODULES = {
-  "math", "statistics", "json", "re", "datetime", "decimal", "fractions",
-  "collections", "itertools", "functools", "string", "textwrap", "hashlib",
-  "base64", "urllib.parse", "typing"
-}
-
-def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    root = name.split(".")[0]
-    if name in ALLOWED_MODULES or root in ALLOWED_MODULES:
-        return __import__(name, globals, locals, fromlist, level)
-    raise ImportError(f"Module '{name}' is blocked inside OpenDeck Python function sandbox.")
-
-SAFE_BUILTINS = {
-    "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
-    "enumerate": enumerate, "filter": filter, "float": float, "frozenset": frozenset,
-    "hasattr": hasattr, "getattr": getattr, "int": int, "isinstance": isinstance,
-    "len": len, "list": list, "map": map, "max": max, "min": min, "pow": pow,
-    "range": range, "reversed": reversed, "round": round, "set": set,
-    "slice": slice, "sorted": sorted, "str": str, "sum": sum, "tuple": tuple,
-    "zip": zip, "Exception": Exception, "ValueError": ValueError, "TypeError": TypeError,
-    "KeyError": KeyError, "RuntimeError": RuntimeError, "__build_class__": __build_class__,
-    "__import__": safe_import, "object": object, "property": property,
-    "staticmethod": staticmethod, "classmethod": classmethod
-}
+${PYTHON_OPENWEBUI_SHIM}
 
 def main():
     payload = json.loads(sys.stdin.read() or "{}")
@@ -131,7 +117,7 @@ def main():
     user = payload.get("user", {})
     valves = payload.get("valves", {})
 
-    ns = {"__builtins__": SAFE_BUILTINS, "__name__": "__opendeck_function__"}
+    ns = {"__builtins__": _SAFE_BUILTINS, "__name__": "__opendeck_function__"}
     exec(compile(source, "<opendeck_function>", "exec"), ns, ns)
 
     cls = ns.get(class_name)
@@ -139,6 +125,11 @@ def main():
         raise RuntimeError(f"Class '{class_name}' not found.")
 
     instance = cls()
+    if not hasattr(instance, "valves") and hasattr(cls, "Valves"):
+        try:
+            instance.valves = cls.Valves()
+        except Exception:
+            pass
     if hasattr(instance, "valves") and isinstance(valves, dict):
         for k, v in valves.items():
             try:
@@ -153,25 +144,48 @@ def main():
 
     fn = getattr(instance, method_name, None)
     if fn is None:
-        # Optional hook (e.g. Filter without outlet) returns body unchanged
         sys.stdout.write(json.dumps({"ok": True, "skipped": True, "result": body}, default=str))
         return
 
     sig = inspect.signature(fn)
-    params = list(sig.parameters.keys())
-    if len(params) >= 2:
-        result = fn(body, user)
-    elif len(params) == 1:
-        result = fn(body)
-    else:
-        result = fn()
+    call_kwargs = {}
+    ctx = {
+        "body": body,
+        "user": user,
+        "__user__": user,
+        "__event_emitter__": _noop_event_emitter,
+        "__event_call__": _noop_event_emitter,
+        "__metadata__": {},
+        "__request__": None,
+        "__model__": {},
+        "__files__": [],
+        "__id__": body.get("id", ""),
+    }
+    params = [p for p in sig.parameters.values()]
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    for p in params:
+        if p.name in ctx:
+            call_kwargs[p.name] = ctx[p.name]
+    if not call_kwargs and len(params) >= 1 and params[0].kind in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        call_kwargs[params[0].name] = body
+    if has_var_kw and "body" not in call_kwargs:
+        call_kwargs["body"] = body
 
-    sys.stdout.write(json.dumps({"ok": True, "skipped": False, "result": result}, default=str))
+    result = fn(**call_kwargs)
+    if inspect.isawaitable(result):
+        result = asyncio.run(result)
+    elif inspect.isgenerator(result):
+        result = "".join(str(chunk) for chunk in result)
+
+    sys.stdout.write(json.dumps({"ok": True, "skipped": False, "result": result, "logs": _TOOL_LOGS}, default=str))
 
 try:
     main()
 except Exception as e:
-    sys.stdout.write(json.dumps({"ok": False, "error": str(e)}))
+    sys.stdout.write(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}", "logs": _TOOL_LOGS}))
 `;
 
 export async function executePythonFunctionIsolated(params: {
@@ -193,7 +207,7 @@ export async function executePythonFunctionIsolated(params: {
     };
   }
 
-  const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 6000, 500), 15000);
+  const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 8000, 500), 15000);
 
   return new Promise((resolve) => {
     const child = spawn('python3', ['-I', '-c', FUNCTION_RUNNER_SCRIPT], {
@@ -201,6 +215,7 @@ export async function executePythonFunctionIsolated(params: {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         PATH: process.env.PATH || '/usr/bin:/bin',
+        PYTHONDONTWRITEBYTECODE: '1',
         PYTHONIOENCODING: 'utf-8',
       },
     });

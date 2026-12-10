@@ -87,10 +87,21 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
   const [pyName, setPyName] = useState('');
   const [pyDescription, setPyDescription] = useState('');
   const [pyCode, setPyCode] = useState(DEFAULT_PYTHON_TEMPLATE);
+  const [pyEntrypoint, setPyEntrypoint] = useState('');
+  const [pyMethods, setPyMethods] = useState<string[]>([]);
+  const [pyInspectInfo, setPyInspectInfo] = useState<{
+    entrypoint: string;
+    description: string;
+    hasValves: boolean;
+    paramNames: string[];
+  } | null>(null);
+  const [inspectingPy, setInspectingPy] = useState(false);
+  const [pyModalError, setPyModalError] = useState<string | null>(null);
   const [savingPy, setSavingPy] = useState(false);
 
   // Create Webhook Tool Modal
   const [showWebhookModal, setShowWebhookModal] = useState(false);
+  const [webhookModalError, setWebhookModalError] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [webhookUrl, setWebhookUrl] = useState('');
@@ -156,7 +167,10 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
     setPyName('');
     setPyDescription('');
     setPyCode(DEFAULT_PYTHON_TEMPLATE);
-    setError(null);
+    setPyEntrypoint('');
+    setPyMethods([]);
+    setPyInspectInfo(null);
+    setPyModalError(null);
     setShowPythonModal(true);
   };
 
@@ -165,13 +179,40 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
     setPyName(tool.name);
     setPyDescription(tool.description);
     setPyCode(tool.pythonCode || DEFAULT_PYTHON_TEMPLATE);
-    setError(null);
+    setPyEntrypoint(tool.pythonEntrypoint || '');
+    setPyMethods(tool.pythonEntrypoint ? [tool.pythonEntrypoint] : []);
+    setPyInspectInfo(null);
+    setPyModalError(null);
     setShowPythonModal(true);
+  };
+
+  const handleInspectPython = async (overrideEntrypoint?: string) => {
+    setPyModalError(null);
+    setInspectingPy(true);
+    try {
+      const info = await api.inspectPythonTool({
+        pythonCode: pyCode,
+        pythonEntrypoint: (overrideEntrypoint ?? pyEntrypoint.trim()) || undefined,
+      });
+      setPyMethods(info.availableEntrypoints);
+      setPyEntrypoint(info.entrypoint);
+      setPyInspectInfo({
+        entrypoint: info.entrypoint,
+        description: info.description,
+        hasValves: info.hasValves,
+        paramNames: Object.keys(info.parameters?.properties || {}),
+      });
+    } catch (err) {
+      setPyInspectInfo(null);
+      setPyModalError(err instanceof Error ? err.message : 'Failed to parse OpenWebUI script.');
+    } finally {
+      setInspectingPy(false);
+    }
   };
 
   const handleSavePythonTool = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    setPyModalError(null);
     setSavingPy(true);
     try {
       let saved: ToolDefinition;
@@ -180,6 +221,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
           name: pyName.trim() || undefined,
           description: pyDescription.trim() || undefined,
           pythonCode: pyCode,
+          pythonEntrypoint: pyEntrypoint.trim() || undefined,
         });
         saved = res.tool;
       } else {
@@ -187,6 +229,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
           name: pyName.trim() || undefined,
           description: pyDescription.trim() || undefined,
           pythonCode: pyCode,
+          pythonEntrypoint: pyEntrypoint.trim() || undefined,
         });
         saved = res.tool;
       }
@@ -194,7 +237,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
       handleSelectTool(saved);
       setShowPythonModal(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save Python tool.');
+      setPyModalError(err instanceof Error ? err.message : 'Failed to save Python tool.');
     } finally {
       setSavingPy(false);
     }
@@ -202,12 +245,12 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
 
   const handleCreateWebhookTool = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    setWebhookModalError(null);
     let parsedSchema;
     try {
       parsedSchema = JSON.parse(paramsText);
     } catch {
-      setError('Parameters schema must be valid JSON.');
+      setWebhookModalError('Parameters schema must be valid JSON.');
       return;
     }
     try {
@@ -226,7 +269,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
       setWebhookUrl('');
       setParamsText(DEFAULT_PARAMS_TEMPLATE);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to register webhook tool.');
+      setWebhookModalError(err instanceof Error ? err.message : 'Failed to register webhook tool.');
     }
   };
 
@@ -254,7 +297,10 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
               </button>
               <button
                 type="button"
-                onClick={() => setShowWebhookModal(true)}
+                onClick={() => {
+                  setWebhookModalError(null);
+                  setShowWebhookModal(true);
+                }}
                 className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-900 text-slate-700 dark:text-zinc-200 px-3.5 py-2 text-xs font-medium cursor-pointer"
               >
                 <Webhook className="w-3.5 h-3.5" />
@@ -448,11 +494,21 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
               </button>
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-              Define a Python <code className="font-mono">class Tools:</code> with type-annotated
-              methods. Parameter schemas and docstrings are automatically extracted for LLM tool
-              calling. Allowed stdlib: math, statistics, json, re, datetime, hashlib, base64,
-              decimal, collections, itertools.
+              Paste any OpenWebUI Python <code className="font-mono">class Tools:</code> script
+              (including <code className="font-mono">Valves</code>, <code className="font-mono">pydantic</code>,{' '}
+              <code className="font-mono">typing</code>, <code className="font-mono">async def</code>,{' '}
+              <code className="font-mono">requests</code>/<code className="font-mono">httpx</code>, and{' '}
+              <code className="font-mono">__user__</code>/<code className="font-mono">__event_emitter__</code>).
             </p>
+
+            {pyModalError && (
+              <div
+                role="alert"
+                className="mt-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2 text-xs text-red-700 dark:text-red-300"
+              >
+                {pyModalError}
+              </div>
+            )}
 
             <form onSubmit={handleSavePythonTool} className="mt-4 space-y-3.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -461,7 +517,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                     htmlFor="py-tool-name"
                     className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
                   >
-                    Tool Identifier (optional — auto-detected from method)
+                    Tool Identifier (optional — auto-detected)
                   </label>
                   <input
                     id="py-tool-name"
@@ -490,16 +546,53 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                 </div>
               </div>
 
+              {pyMethods.length > 1 && (
+                <div>
+                  <label
+                    htmlFor="py-tool-entrypoint"
+                    className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                  >
+                    Method Entrypoint in class Tools ({pyMethods.length} public methods found)
+                  </label>
+                  <select
+                    id="py-tool-entrypoint"
+                    value={pyEntrypoint}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setPyEntrypoint(next);
+                      void handleInspectPython(next);
+                    }}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs font-mono"
+                  >
+                    {pyMethods.map((m) => (
+                      <option key={m} value={m}>
+                        {m}()
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div>
-                <label
-                  htmlFor="py-tool-code"
-                  className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
-                >
-                  Python Source Code
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="py-tool-code"
+                    className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
+                  >
+                    Python Source Code
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleInspectPython()}
+                    disabled={inspectingPy || !pyCode.trim()}
+                    className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50 cursor-pointer"
+                  >
+                    {inspectingPy ? 'Inspecting...' : 'Inspect Script & Parameters'}
+                  </button>
+                </div>
                 <textarea
                   id="py-tool-code"
-                  rows={13}
+                  rows={12}
                   value={pyCode}
                   onChange={(e) => setPyCode(e.target.value)}
                   required
@@ -507,6 +600,22 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                   className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-slate-950 text-slate-100 p-3.5 text-xs font-mono leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-600/40"
                 />
               </div>
+
+              {pyInspectInfo && (
+                <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3.5 py-2 text-[11px] text-emerald-800 dark:text-emerald-300 space-y-0.5">
+                  <p className="font-medium">
+                    Verified OpenWebUI script · Entrypoint:{' '}
+                    <code className="font-mono">{pyInspectInfo.entrypoint}()</code>
+                    {pyInspectInfo.hasValves ? ' · Valves detected' : ''}
+                  </p>
+                  <p className="text-emerald-700 dark:text-emerald-400">
+                    Parameters:{' '}
+                    {pyInspectInfo.paramNames.length > 0
+                      ? pyInspectInfo.paramNames.join(', ')
+                      : 'none'}
+                  </p>
+                </div>
+              )}
 
               <div className="flex justify-end gap-2 pt-1">
                 <button
@@ -555,6 +664,15 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {webhookModalError && (
+              <div
+                role="alert"
+                className="mt-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2 text-xs text-red-700 dark:text-red-300"
+              >
+                {webhookModalError}
+              </div>
+            )}
 
             <form onSubmit={handleCreateWebhookTool} className="mt-4 space-y-3.5">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

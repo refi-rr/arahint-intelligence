@@ -1,4 +1,8 @@
 import { GoogleGenAI, type Content } from '@google/genai';
+import {
+  buildDiscoveryCandidateUrls,
+  extractDiscoveredModelIds,
+} from '../lib/providerUtils.ts';
 import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
 import type {
   ModelParameters,
@@ -464,7 +468,8 @@ async function runOllamaCompletion(params: RunCompletionParams): Promise<RunComp
   const safeBase = validateSafeExternalUrl(params.provider.baseUrl, {
     allowLocalhostForOllama: true,
   });
-  const endpoint = `${safeBase.toString().replace(/\/+$/, '')}/api/chat`;
+  const ollamaRoot = safeBase.toString().replace(/\/+$/, '').replace(/\/(v1|api)$/i, '');
+  const endpoint = `${ollamaRoot}/api/chat`;
 
   const messages: Array<Record<string, unknown>> = [];
   if (params.systemPrompt.trim()) {
@@ -575,7 +580,8 @@ async function runOllamaCompletion(params: RunCompletionParams): Promise<RunComp
 
 async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunCompletionResult> {
   const safeBase = validateSafeExternalUrl(params.provider.baseUrl, { requireHttps: true });
-  const endpoint = `${safeBase.toString().replace(/\/+$/, '')}/v1/messages`;
+  const anthropicRoot = safeBase.toString().replace(/\/+$/, '').replace(/\/v1$/i, '');
+  const endpoint = `${anthropicRoot}/v1/messages`;
 
   const mp = params.modelParams;
   const maxTokens = typeof mp?.maxTokens === 'number' ? mp.maxTokens : 2048;
@@ -657,10 +663,13 @@ async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunC
 }
 
 export async function discoverProviderModels(
-  provider: ProviderRecord
+  provider: Pick<ProviderRecord, 'type' | 'baseUrl' | 'apiKey' | 'models'>
 ): Promise<{ ok: boolean; models: string[]; message: string }> {
   if (provider.type === 'gemini-builtin') {
-    const models = provider.models.length > 0 ? provider.models : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+    const models =
+      provider.models.length > 0
+        ? provider.models
+        : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
     return {
       ok: true,
       models,
@@ -677,98 +686,80 @@ export async function discoverProviderModels(
       requireHttps: provider.type === 'gemini',
     });
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 7000);
-    try {
-      if (provider.type === 'ollama') {
-        const resp = await fetch(`${safeBase.toString().replace(/\/+$/, '')}/api/tags`, {
-          signal: controller.signal,
-        });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = (await resp.json()) as { models?: Array<{ name: string }> };
-        const models = (data.models || []).map((m) => m.name).filter(Boolean);
-        return {
-          ok: true,
-          models: models.length > 0 ? models : provider.models,
-          message: `Connected to Ollama (${models.length} local models discovered).`,
-        };
-      }
+    if (provider.type === 'gemini' && !provider.apiKey) {
+      return {
+        ok: false,
+        models: provider.models,
+        message: 'Enter a Gemini API Key first to auto-detect available models.',
+      };
+    }
 
-      if (provider.type === 'openai-compatible') {
+    const candidates = buildDiscoveryCandidateUrls(provider.type, safeBase.toString());
+    let lastError = 'Endpoint did not return any models.';
+
+    for (const rawCandidateUrl of candidates) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      try {
         const headers: Record<string, string> = {};
-        if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
-        const resp = await fetch(`${safeBase.toString().replace(/\/+$/, '')}/models`, {
+        let fetchUrl = rawCandidateUrl;
+
+        if (provider.type === 'openai-compatible' && provider.apiKey) {
+          headers.Authorization = `Bearer ${provider.apiKey}`;
+        } else if (provider.type === 'anthropic') {
+          if (!provider.apiKey) {
+            return {
+              ok: true,
+              models: provider.models,
+              message: 'Anthropic endpoint reachable (add an API key to auto-detect models).',
+            };
+          }
+          headers['x-api-key'] = provider.apiKey;
+          headers['anthropic-version'] = '2023-06-01';
+        } else if (provider.type === 'gemini' && provider.apiKey) {
+          const urlObj = new URL(rawCandidateUrl);
+          urlObj.searchParams.set('key', provider.apiKey);
+          fetchUrl = urlObj.toString();
+        }
+
+        const resp = await fetch(fetchUrl, {
           headers,
           signal: controller.signal,
         });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = (await resp.json()) as { data?: Array<{ id: string }> };
-        const models = (data.data || []).map((m) => m.id).filter(Boolean).slice(0, 60);
-        return {
-          ok: true,
-          models: models.length > 0 ? models : provider.models,
-          message: `Connected to OpenAI-compatible API (${models.length} models found).`,
-        };
-      }
 
-      if (provider.type === 'gemini') {
-        if (!provider.apiKey) {
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          lastError = `HTTP ${resp.status} from ${rawCandidateUrl}${errText ? `: ${errText.slice(0, 140)}` : ''}`;
+          continue;
+        }
+
+        const data = (await resp.json()) as unknown;
+        const models = extractDiscoveredModelIds(provider.type, data);
+        if (models.length > 0) {
           return {
             ok: true,
-            models: provider.models,
-            message: 'Gemini API provider saved (add an API key to sync remote models).',
+            models,
+            message: `Auto-detected ${models.length} model(s) from ${rawCandidateUrl}.`,
           };
         }
-        const resp = await fetch(
-          `${safeBase.toString().replace(/\/+$/, '')}/v1beta/models?key=${encodeURIComponent(provider.apiKey)}`,
-          { signal: controller.signal }
-        );
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = (await resp.json()) as {
-          models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
-        };
-        const models = (data.models || [])
-          .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
-          .map((m) => (m.name || '').replace(/^models\//, ''))
-          .filter(Boolean)
-          .slice(0, 40);
-        return {
-          ok: true,
-          models: models.length > 0 ? models : provider.models,
-          message: `Connected to Google Gemini API (${models.length} models discovered).`,
-        };
-      }
 
-      // Anthropic: attempt GET /v1/models when API key is configured
-      if (provider.type === 'anthropic' && provider.apiKey) {
-        const resp = await fetch(`${safeBase.toString().replace(/\/+$/, '')}/v1/models`, {
-          headers: {
-            'x-api-key': provider.apiKey,
-            'anthropic-version': '2023-06-01',
-          },
-          signal: controller.signal,
-        });
-        if (resp.ok) {
-          const data = (await resp.json()) as { data?: Array<{ id: string }> };
-          const models = (data.data || []).map((m) => m.id).filter(Boolean).slice(0, 40);
-          if (models.length > 0) {
-            return {
-              ok: true,
-              models,
-              message: `Connected to Anthropic API (${models.length} models discovered).`,
-            };
-          }
-        }
+        lastError = `Connected to ${rawCandidateUrl}, but 0 models were returned.`;
+      } catch (innerErr) {
+        lastError = innerErr instanceof Error ? innerErr.message : String(innerErr);
+      } finally {
+        clearTimeout(timeout);
       }
-
-      return {
-        ok: true,
-        models: provider.models,
-        message: 'Anthropic endpoint validated.',
-      };
-    } finally {
-      clearTimeout(timeout);
     }
+
+    const isLoopback = /127\.0\.0\.1|localhost/i.test(safeBase.hostname);
+    const hint = isLoopback
+      ? ' If backend runs inside Docker, try http://host.docker.internal:<port> instead of 127.0.0.1.'
+      : '';
+    return {
+      ok: false,
+      models: provider.models,
+      message: `${lastError}${hint}`,
+    };
   } catch (err) {
     return {
       ok: false,

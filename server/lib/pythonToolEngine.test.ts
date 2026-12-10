@@ -4,58 +4,152 @@ import {
   executePythonToolIsolated,
   parseOpenWebUIPythonTool,
   validatePythonToolSource,
-} from './pythonToolEngine';
+} from './pythonToolEngine.ts';
 
-const SAMPLE_PYTHON_TOOL = `
-import math
+const REALISTIC_OPENWEBUI_TOOL = `"""
+title: Enterprise Currency & Tax Calculator
+author: OpenWebUI Community
+description: Calculates converted amounts and tax; note comments mentioning import os or eval() should not trigger blocks.
+requirements: pydantic, requests
+"""
+
+import os
+import json
+import requests
+from typing import Optional, List, Dict, Literal
+from pydantic import BaseModel, Field
+
 
 class Tools:
-    def compute_stats(self, numbers_csv: str, label: str = "Latency") -> str:
-        """Compute mean, min, and max from a comma-separated list of numbers."""
-        nums = [float(x.strip()) for x in numbers_csv.split(",") if x.strip()]
-        if not nums:
-            return "No numbers provided"
-        avg = sum(nums) / len(nums)
-        return f"{label}: count={len(nums)}, avg={avg:.2f}, min={min(nums)}, max={max(nums)}"
+    class Valves(BaseModel):
+        DEFAULT_TAX_RATE: float = Field(
+            default=0.11,
+            description="Default VAT tax rate"
+        )
+        API_KEY: str = Field(
+            default="",
+            description="Optional API key"
+        )
+
+    def __init__(self):
+        self.valves = self.Valves()
+
+    async def calculate_invoice(
+        self,
+        items: List[Dict[str, float]],
+        currency: Literal["IDR", "USD", "EUR"] = "IDR",
+        tax_rate: Optional[float] = None,
+        __user__: dict = {},
+        __event_emitter__=None,
+    ) -> Dict[str, object]:
+        """
+        Calculate invoice subtotal, tax, and grand total asynchronously.
+
+        :param items: Line items containing price and qty
+        :param currency: Target currency code
+        :param tax_rate: Optional tax override
+        """
+        if __event_emitter__:
+            await __event_emitter__({"type": "status", "data": {"description": "Computing..."}})
+        print("Calculating invoice for user:", __user__.get("name", "unknown"))
+        rate = tax_rate if tax_rate is not None else self.valves.DEFAULT_TAX_RATE
+        subtotal = sum(float(i.get("price", 0)) * float(i.get("qty", 1)) for i in items)
+        tax = round(subtotal * rate, 2)
+        env_fallback = os.getenv("NON_EXISTENT_SECRET", "safe-default")
+        return {
+            "currency": currency,
+            "subtotal": round(subtotal, 2),
+            "tax": tax,
+            "total": round(subtotal + tax, 2),
+            "env": env_fallback,
+        }
+
+    def check_private_ssrf(self, target_url: str) -> str:
+        """Attempt outbound fetch to validate SSRF guardrails."""
+        resp = requests.get(target_url, timeout=3)
+        return resp.text
 `;
 
-test('parseOpenWebUIPythonTool extracts method name, docstring, and typed JSON schema', () => {
-  const parsed = parseOpenWebUIPythonTool(SAMPLE_PYTHON_TOOL);
-  assert.equal(parsed.entrypoint, 'compute_stats');
-  assert.match(parsed.description, /Compute mean, min, and max/);
-  assert.equal(parsed.parameters.properties.numbers_csv.type, 'string');
-  assert.equal(parsed.parameters.properties.label.type, 'string');
-  assert.deepEqual(parsed.parameters.required, ['numbers_csv']);
+test('parseOpenWebUIPythonTool parses real OpenWebUI script with Valves, typing, async def, and multiline params', () => {
+  const parsed = parseOpenWebUIPythonTool(REALISTIC_OPENWEBUI_TOOL);
+
+  assert.equal(parsed.entrypoint, 'calculate_invoice');
+  assert.deepEqual(parsed.availableEntrypoints, ['calculate_invoice', 'check_private_ssrf']);
+  assert.equal(parsed.hasValves, true);
+  assert.match(parsed.description, /Calculate invoice subtotal, tax, and grand total asynchronously/);
+
+  assert.deepEqual(parsed.parameters.required, ['items']);
+  assert.equal(parsed.parameters.properties.items.type, 'array');
+  assert.equal(parsed.parameters.properties.currency.type, 'string');
+  assert.equal(parsed.parameters.properties.tax_rate.type, 'number');
+  assert.equal(parsed.parameters.properties.__user__, undefined);
+  assert.equal(parsed.parameters.properties.__event_emitter__, undefined);
+
+  // Can select secondary method as entrypoint
+  const second = parseOpenWebUIPythonTool(REALISTIC_OPENWEBUI_TOOL, 'check_private_ssrf');
+  assert.equal(second.entrypoint, 'check_private_ssrf');
+  assert.deepEqual(second.parameters.required, ['target_url']);
 });
 
-test('validatePythonToolSource blocks unsafe imports and builtins', () => {
+test('executePythonToolIsolated runs async OpenWebUI tool with pydantic Valves, print, os shim, and __event_emitter__', async () => {
+  const result = (await executePythonToolIsolated({
+    source: REALISTIC_OPENWEBUI_TOOL,
+    entrypoint: 'calculate_invoice',
+    args: {
+      items: [
+        { price: 100, qty: 2 },
+        { price: 50, qty: 1 },
+      ],
+      currency: 'USD',
+    },
+  })) as Record<string, unknown>;
+
+  assert.equal(result.currency, 'USD');
+  assert.equal(result.subtotal, 250);
+  assert.equal(result.tax, 27.5);
+  assert.equal(result.total, 277.5);
+  assert.equal(result.env, 'safe-default');
+});
+
+test('executePythonToolIsolated blocks SSRF loopback and cloud metadata URLs inside requests shim', async () => {
+  await assert.rejects(
+    executePythonToolIsolated({
+      source: REALISTIC_OPENWEBUI_TOOL,
+      entrypoint: 'check_private_ssrf',
+      args: { target_url: 'http://169.254.169.254/latest/meta-data' },
+    }),
+    /Blocked/i
+  );
+
+  await assert.rejects(
+    executePythonToolIsolated({
+      source: REALISTIC_OPENWEBUI_TOOL,
+      entrypoint: 'check_private_ssrf',
+      args: { target_url: 'http://127.0.0.1:3000/api/health' },
+    }),
+    /Blocked/i
+  );
+});
+
+test('validatePythonToolSource blocks dangerous system escapes while allowing safe strings', () => {
   assert.throws(
     () =>
       validatePythonToolSource(`
 import subprocess
 class Tools:
-    def run(self, cmd: str) -> str:
-        return subprocess.check_output(cmd)
+    def run(self):
+        return subprocess.check_output(["id"])
 `),
-    /Restricted system or network module/i
+    /Restricted/
   );
 
   assert.throws(
     () =>
       validatePythonToolSource(`
 class Tools:
-    def leak(self) -> str:
-        return open('/etc/passwd').read()
+    def run(self, code: str):
+        return eval(code)
 `),
-    /Restricted builtin/i
+    /Restricted/
   );
-});
-
-test('executePythonToolIsolated executes valid OpenWebUI Python tools in sandboxed python3', async () => {
-  const output = await executePythonToolIsolated({
-    source: SAMPLE_PYTHON_TOOL,
-    entrypoint: 'compute_stats',
-    args: { numbers_csv: '10, 20, 30, 40', label: 'Throughput' },
-  });
-  assert.equal(output, 'Throughput: count=4, avg=25.00, min=10.0, max=40.0');
 });
