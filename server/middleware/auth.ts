@@ -38,17 +38,38 @@ export function toPublicUser(user: UserRecord): PublicUser {
   };
 }
 
+export const SESSION_COOKIE_NAME = 'arahint_session';
+
+function extractCookieValue(cookieHeader: string | undefined, name: string): string {
+  if (!cookieHeader) return '';
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(eqIdx + 1).trim());
+      } catch {
+        return part.slice(eqIdx + 1).trim();
+      }
+    }
+  }
+  return '';
+}
+
 export function requireAuth(requiredScope?: TokenScope) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Authentication required. Provide a Bearer token.' });
-      return;
-    }
+    const bearerToken =
+      authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : '';
+    const cookieToken = extractCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
+    const token = bearerToken || cookieToken;
 
-    const token = authHeader.slice('Bearer '.length).trim();
     if (!token) {
-      res.status(401).json({ error: 'Empty Bearer token.' });
+      res.status(401).json({ error: 'Authentication required. Provide a Bearer token.' });
       return;
     }
 

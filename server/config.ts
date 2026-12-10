@@ -46,10 +46,31 @@ function resolveWritableDataDir(preferredDir: string): string {
     fs.mkdirSync(preferredDir, { recursive: true });
     fs.accessSync(preferredDir, fs.constants.W_OK);
     return preferredDir;
-  } catch {
+  } catch (err) {
     const fallbackDir = path.join(os.tmpdir(), 'arahint-data');
     fs.mkdirSync(fallbackDir, { recursive: true });
+    console.warn(
+      `[config] DATA_DIR "${preferredDir}" is not writable (${err instanceof Error ? err.message : 'EACCES'}); falling back to "${fallbackDir}". Fix volume ownership for node (uid 1000) to persist SQLite across container recreates.`
+    );
     return fallbackDir;
+  }
+}
+
+function resolvePersistentAuthSecret(dataDir: string): string {
+  const envSecret = cleanEnv(process.env.AUTH_SECRET);
+  if (envSecret) return envSecret;
+
+  const secretFile = path.join(dataDir, '.auth-secret');
+  try {
+    if (fs.existsSync(secretFile)) {
+      const stored = fs.readFileSync(secretFile, 'utf8').trim();
+      if (stored.length >= 32) return stored;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return fallbackSecret;
   }
 }
 
@@ -69,7 +90,7 @@ export function loadConfig(): ServerConfig {
     dataDir,
     uploadsDir,
     dbPath,
-    authSecret: cleanEnv(process.env.AUTH_SECRET) || fallbackSecret,
+    authSecret: resolvePersistentAuthSecret(dataDir),
     adminBootstrapPasscode: cleanEnv(process.env.OPENDECK_ADMIN_BOOTSTRAP_PASSCODE),
     geminiApiKey: cleanEnv(process.env.GEMINI_API_KEY),
     prometheusScrapeToken: cleanEnv(process.env.PROMETHEUS_SCRAPE_TOKEN),

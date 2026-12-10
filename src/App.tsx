@@ -112,6 +112,17 @@ export default function App() {
       const status = await api.getAuthStatus();
       setNeedsSetup(status.needsSetup);
       setRequiresBootstrapPasscode(status.requiresBootstrapPasscode);
+      if (!status.needsSetup) {
+        try {
+          const me = await api.getMe();
+          if (me.user) {
+            setUser(me.user);
+            await loadWorkspaceData();
+          }
+        } catch {
+          // No active session cookie yet — render login form
+        }
+      }
     } catch (err) {
       // Retry once briefly in case backend container is still warming up
       await new Promise((r) => setTimeout(r, 1000));
@@ -120,6 +131,17 @@ export default function App() {
         setNeedsSetup(status.needsSetup);
         setRequiresBootstrapPasscode(status.requiresBootstrapPasscode);
         setAuthStatusError(null);
+        if (!status.needsSetup) {
+          try {
+            const me = await api.getMe();
+            if (me.user) {
+              setUser(me.user);
+              await loadWorkspaceData();
+            }
+          } catch {
+            // No active session cookie yet
+          }
+        }
       } catch (retryErr) {
         setAuthStatusError(
           retryErr instanceof Error
@@ -130,7 +152,7 @@ export default function App() {
         );
       }
     }
-  }, []);
+  }, [loadWorkspaceData]);
 
   useEffect(() => {
     refreshAuthStatus().finally(() => setBootLoading(false));
@@ -155,6 +177,7 @@ export default function App() {
   };
 
   const handleSignOut = () => {
+    void api.logout().catch(() => {});
     setAuthToken(null);
     setUser(null);
     setChats([]);

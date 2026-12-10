@@ -10,7 +10,12 @@ import {
   updateUserRole,
 } from '../db/database.ts';
 import { hashPassword, signSessionToken, verifyPassword } from '../lib/authCrypto.ts';
-import { requireAdmin, requireAuth, toPublicUser } from '../middleware/auth.ts';
+import {
+  requireAdmin,
+  requireAuth,
+  SESSION_COOKIE_NAME,
+  toPublicUser,
+} from '../middleware/auth.ts';
 import { hasGeminiServerKey } from '../services/gemini.ts';
 
 export const authRouter = Router();
@@ -32,6 +37,30 @@ function timingSafeCompareString(a: string, b: string): boolean {
   const bufB = Buffer.from(b);
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || proto.split(',')[0]?.trim() === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isHttpsRequest(req),
+    path: '/',
+    maxAge: 1000 * 60 * 60 * 24 * 7,
+  });
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isHttpsRequest(req),
+    path: '/',
+  });
 }
 
 function handleSignIn(req: Request, res: Response): void {
@@ -59,6 +88,7 @@ function handleSignIn(req: Request, res: Response): void {
     { sub: user.id, email: user.email, role: user.role },
     config.authSecret
   );
+  setSessionCookie(req, res, token);
 
   const publicUser = toPublicUser(user);
   res.json({
@@ -114,6 +144,7 @@ authRouter.post('/setup', (req, res) => {
     { sub: user.id, email: user.email, role: user.role },
     config.authSecret
   );
+  setSessionCookie(req, res, token);
 
   res.status(201).json({
     token,
@@ -131,6 +162,16 @@ authRouter.post('/register', (_req, res) => {
 authRouter.post('/login', handleSignIn);
 // OpenWebUI-compatible sign-in alias (/api/v1/auths/signin)
 authRouter.post('/signin', handleSignIn);
+
+authRouter.post('/logout', (req, res) => {
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+authRouter.post('/signout', (req, res) => {
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
 
 authRouter.get('/me', requireAuth(), (req, res) => {
   res.json({

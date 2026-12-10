@@ -85,6 +85,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   const resp = await fetch(resolveApiUrl(path), {
     ...init,
+    credentials: 'same-origin',
     headers,
   });
 
@@ -134,6 +135,11 @@ export const api = {
     request<{ token: string; user: PublicUser }>('/api/v1/auths/signin', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  logout: () =>
+    request<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
     }),
 
   getMe: () => request<{ user: PublicUser; authType: string }>('/api/auth/me'),

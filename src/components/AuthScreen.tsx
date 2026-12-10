@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, KeyRound, Moon, ShieldCheck, Sun } from 'lucide-react';
+import { ArrowRight, Eye, EyeOff, KeyRound, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { api, setAuthToken } from '../services/api';
 import type { PublicUser } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -27,6 +27,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [bootstrapPasscode, setBootstrapPasscode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -63,6 +65,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           ? 'Please enter your password.'
           : 'Password must be at least 8 characters.'
       );
+      return;
+    }
+    if (mode === 'setup' && password !== confirmPassword) {
+      setError('Password and Confirm Password do not match.');
       return;
     }
 
@@ -235,17 +241,52 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   >
                     Password
                   </label>
-                  <input
-                    id="auth-password"
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder={mode === 'login' ? 'Enter password' : 'Minimum 8 characters'}
-                    autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-                    required
-                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/40 focus:border-blue-600"
-                  />
+                  <div className="relative">
+                    <input
+                      id="auth-password"
+                      type={showPassword ? 'text' : 'password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder={mode === 'login' ? 'Enter password' : 'Minimum 8 characters'}
+                      autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                      required
+                      className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 pl-3.5 pr-10 py-2.5 text-sm text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/40 focus:border-blue-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-pointer"
+                    >
+                      {showPassword ? (
+                        <EyeOff className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="w-4 h-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
                 </div>
+
+                {mode === 'setup' && (
+                  <div>
+                    <label
+                      htmlFor="auth-confirm-password"
+                      className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5"
+                    >
+                      Confirm Password
+                    </label>
+                    <input
+                      id="auth-confirm-password"
+                      type={showPassword ? 'text' : 'password'}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
+                      autoComplete="new-password"
+                      required
+                      className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/40 focus:border-blue-600"
+                    />
+                  </div>
+                )}
 
                 {mode === 'setup' && requiresBootstrapPasscode && (
                   <div>
