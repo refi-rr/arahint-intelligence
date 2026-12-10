@@ -1,9 +1,7 @@
 import crypto from 'node:crypto';
-import { getSearchableChunks } from '../db/database.ts';
 import { getDataSourceById, listDataSources } from '../db/dataSourcesDb.ts';
 import { classifyDataIntent, rankDataSourcesForIntent } from '../lib/dataIntentEngine.ts';
 import { executePythonToolIsolated } from '../lib/pythonToolEngine.ts';
-import { rankChunks } from '../lib/ragEngine.ts';
 import {
   evaluateMathExpression,
   formatAndValidateJson,
@@ -12,6 +10,7 @@ import {
 import type { ToolCallTrace, ToolDefinitionRecord } from '../types.ts';
 import { executeReadOnlyApiOnSource, executeReadOnlySqlOnSource } from './dataSourceExecutor.ts';
 import { generateGeminiEmbeddings } from './gemini.ts';
+import { searchKnowledgeHybrid } from './pgVectorStore.ts';
 
 export async function executeToolDefinition(params: {
   tool: ToolDefinitionRecord;
@@ -153,13 +152,19 @@ export async function executeToolDefinition(params: {
           const query = String(params.args.query ?? '').trim();
           if (!query) throw new Error('Query is required');
           const topK = Math.min(8, Math.max(1, Number(params.args.topK) || 4));
-          const searchable = getSearchableChunks(params.collectionIds);
           const [queryEmb] = await generateGeminiEmbeddings([query]);
-          const hits = rankChunks(query, searchable, queryEmb, topK);
+          const hybrid = await searchKnowledgeHybrid({
+            query,
+            queryEmbedding: queryEmb,
+            collectionIds: params.collectionIds,
+            topK,
+          });
           result = {
             query,
-            matchCount: hits.length,
-            matches: hits.map((h) => ({
+            vectorEngine: hybrid.vectorEngine,
+            latencyMs: hybrid.latencyMs,
+            matchCount: hybrid.matches.length,
+            matches: hybrid.matches.map((h) => ({
               documentName: h.documentName,
               collectionName: h.collectionName,
               chunkIndex: h.chunkIndex + 1,

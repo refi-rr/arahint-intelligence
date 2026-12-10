@@ -40,13 +40,17 @@ import {
   mergeMappedProfileConfig,
 } from '../lib/modelAcl.ts';
 import { executePythonFunctionIsolated } from '../lib/pythonFunctionEngine.ts';
-import { buildRagPromptContext, rankChunks } from '../lib/ragEngine.ts';
+import {
+  buildRagPromptContext,
+  shouldSkipRagForTrivialQuery,
+} from '../lib/ragEngine.ts';
 import { requireAuth } from '../middleware/auth.ts';
 import {
   buildChatDataSourcesPromptBlock,
   getNativeDataConnectorTools,
 } from '../services/dataIntentRouter.ts';
 import { generateGeminiEmbeddings } from '../services/gemini.ts';
+import { searchKnowledgeHybrid } from '../services/pgVectorStore.ts';
 import { runProviderCompletion } from '../services/providers.ts';
 import type {
   MessageGovernanceMeta,
@@ -459,15 +463,20 @@ chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res)
   sendEvent('user_message', { message: userMsg, title: autoTitle });
 
   try {
-    // 1. RAG Retrieval across mapped + selected knowledge collections
+    // 1. Low-Latency Hybrid RAG Retrieval (PostgreSQL pgvector HNSW + GIN tsvector or Embedded Hybrid RRF)
     let citations: RagCitation[] = [];
     let ragPrompt = '';
-    if (merged.collectionIds.length > 0) {
-      const searchable = getSearchableChunks(merged.collectionIds);
-      if (searchable.length > 0) {
-        const [queryEmb] = await generateGeminiEmbeddings([sanitizedUserPrompt]);
-        const matches = rankChunks(sanitizedUserPrompt, searchable, queryEmb, 4);
-        citations = matches.map((m) => ({
+    if (merged.collectionIds.length > 0 && !shouldSkipRagForTrivialQuery(sanitizedUserPrompt)) {
+      const [queryEmb] = await generateGeminiEmbeddings([sanitizedUserPrompt]);
+      const hybrid = await searchKnowledgeHybrid({
+        query: sanitizedUserPrompt,
+        queryEmbedding: queryEmb,
+        collectionIds: merged.collectionIds,
+        topK: 4,
+        maxContextTokens: 1600,
+      });
+      if (hybrid.matches.length > 0) {
+        citations = hybrid.matches.map((m) => ({
           chunkId: m.id,
           documentId: m.documentId,
           documentName: m.documentName,
@@ -477,10 +486,8 @@ chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res)
           score: m.score,
           excerpt: m.content.slice(0, 420),
         }));
-        ragPrompt = buildRagPromptContext(matches);
-        if (citations.length > 0) {
-          sendEvent('citations', { citations });
-        }
+        ragPrompt = buildRagPromptContext(hybrid.matches);
+        sendEvent('citations', { citations });
       }
     }
 
@@ -917,24 +924,31 @@ export async function handleOpenWebUICompletion(req: Request, res: Response): Pr
 
   let citations: RagCitation[] = [];
   let ragPrompt = '';
-  if (merged.collectionIds.length > 0 && lastUserSanitized) {
-    const searchable = getSearchableChunks(merged.collectionIds);
-    if (searchable.length > 0) {
-      const [queryEmb] = await generateGeminiEmbeddings([lastUserSanitized]);
-      const hits = rankChunks(lastUserSanitized, searchable, queryEmb, 4);
-      if (hits.length > 0) {
-        ragPrompt = buildRagPromptContext(hits);
-        citations = hits.map((h) => ({
-          chunkId: h.id,
-          documentId: h.documentId,
-          documentName: h.documentName,
-          collectionId: h.collectionId,
-          collectionName: h.collectionName,
-          chunkIndex: h.chunkIndex,
-          score: h.score,
-          excerpt: h.content.slice(0, 320),
-        }));
-      }
+  if (
+    merged.collectionIds.length > 0 &&
+    lastUserSanitized &&
+    !shouldSkipRagForTrivialQuery(lastUserSanitized)
+  ) {
+    const [queryEmb] = await generateGeminiEmbeddings([lastUserSanitized]);
+    const hybrid = await searchKnowledgeHybrid({
+      query: lastUserSanitized,
+      queryEmbedding: queryEmb,
+      collectionIds: merged.collectionIds,
+      topK: 4,
+      maxContextTokens: 1600,
+    });
+    if (hybrid.matches.length > 0) {
+      ragPrompt = buildRagPromptContext(hybrid.matches);
+      citations = hybrid.matches.map((h) => ({
+        chunkId: h.id,
+        documentId: h.documentId,
+        documentName: h.documentName,
+        collectionId: h.collectionId,
+        collectionName: h.collectionName,
+        chunkIndex: h.chunkIndex,
+        score: h.score,
+        excerpt: h.content.slice(0, 320),
+      }));
     }
   }
 

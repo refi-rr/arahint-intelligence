@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, Copy, Layers, Server, Terminal } from 'lucide-react';
+import { Check, Copy, Database, HardDrive, Layers, Server } from 'lucide-react';
 
 export const DeploymentManager: React.FC = () => {
   const [mode, setMode] = useState<'docker' | 'host'>('docker');
@@ -18,44 +18,54 @@ export const DeploymentManager: React.FC = () => {
   const dockerQuickStart = `# 1. Copy example settings
 cp .env.example .env
 
-# 2. Build and start separated Frontend (port 8120) and Backend (port 3000)
+# 2. Build & launch Frontend (8120), Backend (3000), PostgreSQL pgvector (5432), and MinIO S3 (9000)
 docker compose up -d --build
 
-# 3. Check running services
+# 3. Verify all 4 containers are healthy
 docker compose ps`;
 
   const dockerComposePreview = `services:
-  arahint-backend:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
-    container_name: arahint-backend
-    restart: unless-stopped
-    ports:
-      - "3000:3000"
+  arahint-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: arahint-postgres
+    ports: ["5432:5432"]
     environment:
-      - NODE_ENV=production
-      - PORT=3000
-      - DATA_DIR=/app/data
-      - GEMINI_API_KEY=\${GEMINI_API_KEY:-}
+      - POSTGRES_DB=arahint
+      - POSTGRES_USER=arahint
+      - POSTGRES_PASSWORD=\${PG_PASSWORD:-arahint_pg_secret}
     volumes:
-      - arahint_data:/app/data
+      - arahint_pgdata:/var/lib/postgresql/data
+      - ./deploy/init-pgvector.sql:/docker-entrypoint-initdb.d/01-init-pgvector.sql:ro
+
+  arahint-s3:
+    image: minio/minio:latest
+    container_name: arahint-s3
+    command: server /data --console-address ":9001"
+    ports: ["9000:9000", "9001:9001"]
+    environment:
+      - MINIO_ROOT_USER=\${S3_ACCESS_KEY_ID:-arahintadmin}
+      - MINIO_ROOT_PASSWORD=\${S3_SECRET_ACCESS_KEY:-arahintsecret123}
+    volumes:
+      - arahint_s3data:/data
+
+  arahint-backend:
+    build: { context: ., dockerfile: Dockerfile.backend }
+    container_name: arahint-backend
+    ports: ["3000:3000"]
+    environment:
+      - PORT=3000
+      - API_ONLY=true
+      - PG_HOST=arahint-postgres
+      - PG_DATABASE=arahint
+      - S3_ENDPOINT=http://arahint-s3:9000
+      - S3_BUCKET=arahint-knowledge
 
   arahint-frontend:
-    build:
-      context: .
-      dockerfile: Dockerfile.frontend
+    build: { context: ., dockerfile: Dockerfile.frontend }
     container_name: arahint-frontend
-    restart: unless-stopped
-    depends_on:
-      - arahint-backend
-    ports:
-      - "8120:8120"
+    ports: ["8120:8120"]
     environment:
-      - BACKEND_UPSTREAM=http://arahint-backend:3000
-
-volumes:
-  arahint_data:`;
+      - BACKEND_UPSTREAM=http://arahint-backend:3000`;
 
   const hostSingleProcessCmd = `# 1. Install packages and build web interface
 npm install
@@ -83,7 +93,7 @@ npm run build
               Server Setup &amp; Deployment
             </h1>
             <p className="text-sm text-slate-600 dark:text-zinc-400">
-              Run Arahint Intelligence with separated Docker Compose containers (Frontend on port 8120 + Backend on port 3000) or directly on your host server without Docker.
+              Deploy with separated Docker Compose containers (Frontend on port 8120, Backend on port 3000, PostgreSQL pgvector on 5432, and MinIO S3 on 9000) or run directly on your host server.
             </p>
           </div>
 
@@ -98,7 +108,7 @@ npm run build
               }`}
             >
               <Layers className="w-3.5 h-3.5" />
-              <span>Docker Compose (Port 8120 + 3000)</span>
+              <span>Docker Compose (FE 8120 + BE 3000 + PGVector + S3)</span>
             </button>
             <button
               type="button"
@@ -115,33 +125,48 @@ npm run build
           </div>
         </div>
 
-        {/* Summary Strip */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {/* 4-Service Summary Strip */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="rounded-xl border border-slate-200 dark:border-zinc-800 p-4 space-y-1">
-            <p className="text-xs text-slate-500 dark:text-zinc-400">Frontend Web Port</p>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">Frontend Web UI</p>
             <p className="font-mono text-2xl font-semibold tabular-nums text-slate-950 dark:text-zinc-50">
-              8120
+              :8120
             </p>
             <p className="text-xs text-slate-500 dark:text-zinc-400">
-              Dedicated web interface container (<code className="font-mono">http://localhost:8120</code>)
+              Separated Nginx web container (<code className="font-mono">arahint-frontend</code>)
             </p>
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-zinc-800 p-4 space-y-1">
-            <p className="text-xs text-slate-500 dark:text-zinc-400">Backend Service Port</p>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">Backend Service</p>
             <p className="font-mono text-2xl font-semibold tabular-nums text-slate-950 dark:text-zinc-50">
-              3000
+              :3000
             </p>
             <p className="text-xs text-slate-500 dark:text-zinc-400">
-              Separated API, database &amp; Python 3 automation engine
+              Node 22 API &amp; Python 3 engine (<code className="font-mono">arahint-backend</code>)
             </p>
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-zinc-800 p-4 space-y-1">
-            <p className="text-xs text-slate-500 dark:text-zinc-400">Flexible Modes</p>
-            <p className="font-display text-lg font-semibold text-slate-950 dark:text-zinc-50">
-              Docker or Native Host
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-slate-500 dark:text-zinc-400">PostgreSQL + pgvector</p>
+              <Database className="w-3.5 h-3.5 text-blue-600" />
+            </div>
+            <p className="font-mono text-2xl font-semibold tabular-nums text-slate-950 dark:text-zinc-50">
+              :5432
             </p>
             <p className="text-xs text-slate-500 dark:text-zinc-400">
-              Switch between separated containers or direct Linux/macOS host processes anytime
+              768-dim HNSW vector &amp; GIN search (<code className="font-mono">pgvector:pg16</code>)
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-zinc-800 p-4 space-y-1">
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-slate-500 dark:text-zinc-400">MinIO S3 Storage</p>
+              <HardDrive className="w-3.5 h-3.5 text-emerald-600" />
+            </div>
+            <p className="font-mono text-2xl font-semibold tabular-nums text-slate-950 dark:text-zinc-50">
+              :9000
+            </p>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">
+              Raw document file archive bucket (<code className="font-mono">arahint-knowledge</code>)
             </p>
           </div>
         </div>
@@ -152,10 +177,10 @@ npm run build
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                    1. Start Separated Frontend (8120) &amp; Backend (3000) with Docker Compose
+                    1. Launch Complete Stack with Docker Compose
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-zinc-400">
-                    The web interface runs inside its own Nginx container on port 8120 and forwards API requests automatically to the backend container.
+                    Starts PostgreSQL 16 with <code className="font-mono">pgvector</code> (auto-creates HNSW &amp; GIN indexes), MinIO S3 (auto-creates <code className="font-mono">arahint-knowledge</code> bucket), Backend API (3000), and Frontend UI (8120).
                   </p>
                 </div>
                 <button
@@ -180,13 +205,10 @@ npm run build
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                    2. Included Files in Project Root
+                    2. Ready-to-Run docker-compose.yml (PostgreSQL pgvector + MinIO S3 + Backend + Frontend 8120)
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-zinc-400">
-                    <code className="font-mono">docker-compose.yml</code>,{' '}
-                    <code className="font-mono">Dockerfile.frontend</code> (Port 8120),{' '}
-                    <code className="font-mono">Dockerfile.backend</code> (Port 3000), and{' '}
-                    <code className="font-mono">deploy/nginx-frontend.conf</code> are ready in the project folder.
+                    Included in the project root along with <code className="font-mono">deploy/init-pgvector.sql</code>, <code className="font-mono">Dockerfile.frontend</code>, and <code className="font-mono">Dockerfile.backend</code>.
                   </p>
                 </div>
                 <button

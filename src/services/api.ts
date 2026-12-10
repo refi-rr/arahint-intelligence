@@ -17,6 +17,7 @@ import type {
   ModelProfile,
   OpenWebUIFunctionType,
   PersonalAccessToken,
+  PgVectorRuntimeSettings,
   PiiRule,
   PrometheusSummaryPayload,
   ProviderType,
@@ -424,13 +425,18 @@ export const api = {
     }),
 
   searchKnowledge: (payload: { query: string; collectionIds?: string[]; topK?: number }) =>
-    request<{ query: string; totalIndexedChunks: number; matches: RagCitation[] }>(
-      '/api/knowledge/search',
-      { method: 'POST', body: JSON.stringify(payload) }
-    ),
+    request<{
+      query: string;
+      totalIndexedChunks: number;
+      vectorEngine?: 'pgvector-hnsw' | 'embedded-hybrid';
+      latencyMs?: number;
+      matches: RagCitation[];
+    }>('/api/knowledge/search', { method: 'POST', body: JSON.stringify(payload) }),
 
   getStorageSettings: () =>
-    request<{ storage: StorageRuntimeSettings }>('/api/knowledge/storage'),
+    request<{ storage: StorageRuntimeSettings; pgvector?: PgVectorRuntimeSettings }>(
+      '/api/knowledge/storage'
+    ),
 
   updateStorageSettings: (payload: {
     enabled: boolean;
@@ -441,15 +447,44 @@ export const api = {
     secretAccessKey?: string;
     forcePathStyle: boolean;
   }) =>
-    request<{ storage: StorageRuntimeSettings }>('/api/knowledge/storage', {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+    request<{ storage: StorageRuntimeSettings; pgvector?: PgVectorRuntimeSettings }>(
+      '/api/knowledge/storage',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
 
   testStorageConnection: () =>
     request<{ ok: boolean; message: string }>('/api/knowledge/storage/test', {
       method: 'POST',
     }),
+
+  updatePgVectorSettings: (payload: {
+    enabled: boolean;
+    host: string;
+    port: number;
+    database: string;
+    user: string;
+    password?: string;
+    ssl?: boolean;
+  }) =>
+    request<{ pgvector: PgVectorRuntimeSettings }>('/api/knowledge/pgvector', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  testPgVectorConnection: () =>
+    request<{ ok: boolean; message: string; pgvectorStatus: PgVectorRuntimeSettings }>(
+      '/api/knowledge/pgvector/test',
+      { method: 'POST' }
+    ),
+
+  syncPgVectorChunks: () =>
+    request<{ ok: boolean; syncedChunks: number; message: string; pgvector: PgVectorRuntimeSettings }>(
+      '/api/knowledge/pgvector/sync',
+      { method: 'POST' }
+    ),
 
   // Tools (Python & Webhook)
   listTools: () => request<{ tools: ToolDefinition[] }>('/api/tools'),

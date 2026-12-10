@@ -11,6 +11,14 @@ export interface ServerConfig {
   geminiApiKey: string;
   prometheusScrapeToken: string;
   allowedSqliteDirs: string[];
+  postgres: {
+    host: string;
+    port: number;
+    database: string;
+    user: string;
+    password: string;
+    ssl: boolean;
+  };
   s3: {
     endpoint: string;
     region: string;
@@ -51,6 +59,14 @@ export function loadConfig(): ServerConfig {
     geminiApiKey: cleanEnv(process.env.GEMINI_API_KEY),
     prometheusScrapeToken: cleanEnv(process.env.PROMETHEUS_SCRAPE_TOKEN),
     allowedSqliteDirs: [dataDir, ...extraSqliteDirs],
+    postgres: {
+      host: cleanEnv(process.env.PG_HOST),
+      port: Number(cleanEnv(process.env.PG_PORT)) || 5432,
+      database: cleanEnv(process.env.PG_DATABASE) || 'arahint',
+      user: cleanEnv(process.env.PG_USER) || 'arahint',
+      password: cleanEnv(process.env.PG_PASSWORD),
+      ssl: cleanEnv(process.env.PG_SSL) === 'true',
+    },
     s3: {
       endpoint: cleanEnv(process.env.S3_ENDPOINT),
       region: cleanEnv(process.env.S3_REGION) || 'us-east-1',

@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { config } from '../config.ts';
 import { parseOpenWebUIPythonTool } from '../lib/pythonToolEngine.ts';
 import { chunkText } from '../lib/ragEngine.ts';
+import { computeDeterministicEmbedding768 } from '../services/gemini.ts';
 import type {
   ChatConversation,
   ChatMessage,
@@ -1633,7 +1634,7 @@ The full OpenAPI 3.1 specification is published at GET /api/openapi.json. Admini
 
   const chunks = chunkText(sampleDocText, col.chunkSize, col.chunkOverlap).map((c) => ({
     ...c,
-    embedding: null,
+    embedding: computeDeterministicEmbedding768(c.content),
   }));
 
   createDocumentWithChunks({

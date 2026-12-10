@@ -386,6 +386,21 @@ export interface StorageRuntimeSettings {
   s3Configured: boolean;
 }
 
+export interface PgVectorRuntimeSettings {
+  activeBackend: 'pgvector' | 'embedded-hybrid';
+  enabled: boolean;
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  ssl: boolean;
+  configured: boolean;
+  pgvectorExtensionReady: boolean;
+  indexedVectorCount: number;
+  embeddingDimension: number;
+  indexType: string;
+}
+
 export type WorkflowNodeType =
   | 'manual_trigger'
   | 'webhook_trigger'

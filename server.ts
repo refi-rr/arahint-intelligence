@@ -31,15 +31,24 @@ import { tokensRouter } from './server/routes/tokens.ts';
 import { toolsRouter } from './server/routes/tools.ts';
 import { webhooksRouter, workflowsRouter } from './server/routes/workflows.ts';
 import { startWorkflowScheduler } from './server/services/workflowRunner.ts';
+import {
+  ensurePgVectorSchema,
+  syncAllLocalChunksToPgVector,
+} from './server/services/pgVectorStore.ts';
 
 async function startHostServer() {
-  // Initialize SQLite database, governance extensions, audit trail, read-only data connectors, & workflow automation tables
+  // Initialize database tables, governance extensions, audit trail, read-only data connectors, & workflow automation tables
   getDb();
   ensureExtensionsSchema();
   ensureWorkflowsSchema();
   ensureAuditSchema();
   ensureDataSourcesSchema();
   startWorkflowScheduler();
+  void ensurePgVectorSchema()
+    .then((ready) => {
+      if (ready) return syncAllLocalChunksToPgVector();
+    })
+    .catch(() => {});
 
   recordAuditEvent({
     category: 'system',
