@@ -1,0 +1,117 @@
+import type { NextFunction, Request, Response } from 'express';
+import { config } from '../config.ts';
+import {
+  findTenantById,
+  findTokenByHash,
+  findUserById,
+  touchTokenLastUsed,
+} from '../db/database.ts';
+import { hashPersonalAccessToken, verifySessionToken } from '../lib/authCrypto.ts';
+import type { PublicUser, TokenScope, UserRecord } from '../types.ts';
+
+export interface AuthContext {
+  user: PublicUser;
+  authType: 'session' | 'pat';
+  scopes: TokenScope[] | ['*'];
+  tokenId?: string;
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      auth?: AuthContext;
+    }
+  }
+}
+
+export function toPublicUser(user: UserRecord): PublicUser {
+  const tenant = user.tenantId ? findTenantById(user.tenantId) : null;
+  return {
+    id: user.id,
+    tenantId: user.tenantId,
+    tenantName: tenant?.name,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    allowedModelIds: user.allowedModelIds,
+    createdAt: user.createdAt,
+  };
+}
+
+export function requireAuth(requiredScope?: TokenScope) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required. Provide a Bearer token.' });
+      return;
+    }
+
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (!token) {
+      res.status(401).json({ error: 'Empty Bearer token.' });
+      return;
+    }
+
+    // 1. Personal Access Token (odk_...)
+    if (token.startsWith('odk_')) {
+      const tokenHash = hashPersonalAccessToken(token);
+      const record = findTokenByHash(tokenHash);
+      if (!record) {
+        res.status(401).json({ error: 'Invalid or revoked API key.' });
+        return;
+      }
+      if (record.expiresAt && new Date(record.expiresAt).getTime() < Date.now()) {
+        res.status(401).json({ error: 'API key has expired.' });
+        return;
+      }
+      if (requiredScope && !record.scopes.includes(requiredScope)) {
+        res.status(403).json({
+          error: `API key is missing required scope: ${requiredScope}`,
+        });
+        return;
+      }
+      const user = findUserById(record.userId);
+      if (!user) {
+        res.status(401).json({ error: 'API key owner no longer exists.' });
+        return;
+      }
+      touchTokenLastUsed(record.id);
+      req.auth = {
+        user: toPublicUser(user),
+        authType: 'pat',
+        scopes: record.scopes,
+        tokenId: record.id,
+      };
+      next();
+      return;
+    }
+
+    // 2. Signed Session Token
+    const payload = verifySessionToken(token, config.authSecret);
+    if (!payload) {
+      res.status(401).json({ error: 'Invalid or expired session token.' });
+      return;
+    }
+
+    const user = findUserById(payload.sub);
+    if (!user) {
+      res.status(401).json({ error: 'User account not found.' });
+      return;
+    }
+
+    req.auth = {
+      user: toPublicUser(user),
+      authType: 'session',
+      scopes: ['*'],
+    };
+    next();
+  };
+}
+
+export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (!req.auth || req.auth.user.role !== 'admin') {
+    res.status(403).json({ error: 'Administrator privileges required.' });
+    return;
+  }
+  next();
+}

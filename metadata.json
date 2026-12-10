@@ -1,0 +1,6 @@
+{
+  "name": "OpenDeck",
+  "description": "Self-hosted OpenWebUI-class AI workspace PWA with multi-provider compatibility, tool calling, RAG knowledge base, S3 document storage, and per-user authentication tokens.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

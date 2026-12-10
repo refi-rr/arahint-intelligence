@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="116" fill="#0F172A"/>
+  <rect x="64" y="64" width="384" height="384" rx="84" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="4"/>
+  <!-- Arahint Intelligence directional apex "A" compass mark -->
+  <path d="M256 112L368 372H316L256 226L196 372H144L256 112Z" fill="#FFFFFF"/>
+  <path d="M256 266L302 372H210L256 266Z" fill="#2563EB"/>
+  <circle cx="256" cy="112" r="14" fill="#60A5FA"/>
+</svg>

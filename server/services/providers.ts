@@ -1,0 +1,779 @@
+import { GoogleGenAI, type Content } from '@google/genai';
+import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
+import type {
+  ModelParameters,
+  ProviderRecord,
+  ToolCallTrace,
+  ToolDefinitionRecord,
+} from '../types.ts';
+import {
+  getGeminiClient,
+  toGeminiContents,
+  toGeminiFunctionDeclarations,
+} from './gemini.ts';
+import { executeToolDefinition } from './tools.ts';
+
+export interface CompletionCallbacks {
+  onDelta: (chunk: string) => void;
+  onToolCall: (trace: ToolCallTrace) => void;
+  onReasoning?: (reasoning: string) => void;
+}
+
+export interface RunCompletionParams {
+  provider: ProviderRecord;
+  modelId: string;
+  systemPrompt: string;
+  history: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
+  tools: ToolDefinitionRecord[];
+  userId: string;
+  collectionIds: string[];
+  modelParams?: ModelParameters;
+  callbacks: CompletionCallbacks;
+}
+
+export interface CompletionUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
+export interface RunCompletionResult {
+  content: string;
+  reasoning?: string;
+  toolCalls: ToolCallTrace[];
+  usage?: CompletionUsage;
+}
+
+export function extractThinkBlocks(raw: string): { content: string; reasoning: string } {
+  const thinkMatches: string[] = [];
+  const stripped = raw
+    .replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner: string) => {
+      if (inner.trim()) thinkMatches.push(inner.trim());
+      return '';
+    })
+    .trim();
+  return {
+    content: stripped,
+    reasoning: thinkMatches.join('\n\n'),
+  };
+}
+
+function resolveThinkingBudget(mp?: ModelParameters): number | undefined {
+  if (!mp) return undefined;
+  if (typeof mp.thinkingBudget === 'number' && mp.thinkingBudget >= 0) {
+    return mp.thinkingBudget;
+  }
+  switch (mp.reasoningEffort) {
+    case 'off':
+      return 0;
+    case 'low':
+      return 1024;
+    case 'medium':
+      return 4096;
+    case 'high':
+      return 12288;
+    default:
+      return undefined;
+  }
+}
+
+export async function runProviderCompletion(
+  params: RunCompletionParams
+): Promise<RunCompletionResult> {
+  switch (params.provider.type) {
+    case 'gemini-builtin':
+    case 'gemini':
+      return runGeminiCompletion(params);
+    case 'openai-compatible':
+      return runOpenAICompatibleCompletion(params);
+    case 'ollama':
+      return runOllamaCompletion(params);
+    case 'anthropic':
+      return runAnthropicCompletion(params);
+    default:
+      throw new Error(`Unsupported provider type: ${params.provider.type}`);
+  }
+}
+
+function buildGeminiConfig(params: RunCompletionParams, declarations: unknown[]): Record<string, unknown> {
+  const config: Record<string, unknown> = {};
+  if (params.systemPrompt.trim()) {
+    config.systemInstruction = params.systemPrompt.trim();
+  }
+  if (declarations.length > 0) {
+    config.tools = [{ functionDeclarations: declarations }];
+  }
+
+  const mp = params.modelParams;
+  if (mp) {
+    if (typeof mp.temperature === 'number') config.temperature = mp.temperature;
+    if (typeof mp.topP === 'number') config.topP = mp.topP;
+    if (typeof mp.topK === 'number') config.topK = mp.topK;
+    if (typeof mp.maxTokens === 'number') config.maxOutputTokens = mp.maxTokens;
+    if (typeof mp.presencePenalty === 'number') config.presencePenalty = mp.presencePenalty;
+    if (typeof mp.frequencyPenalty === 'number') config.frequencyPenalty = mp.frequencyPenalty;
+    if (typeof mp.seed === 'number') config.seed = mp.seed;
+    if (Array.isArray(mp.stopSequences) && mp.stopSequences.length > 0) {
+      config.stopSequences = mp.stopSequences;
+    }
+    const budget = resolveThinkingBudget(mp);
+    if (typeof budget === 'number') {
+      config.thinkingConfig = {
+        thinkingBudget: budget,
+        includeThoughts: budget > 0,
+      };
+    }
+    if (mp.customParams && typeof mp.customParams === 'object') {
+      for (const [k, v] of Object.entries(mp.customParams)) {
+        if (!(k in config) && k !== 'tools' && k !== 'systemInstruction') {
+          config[k] = v;
+        }
+      }
+    }
+  }
+
+  return config;
+}
+
+function extractGeminiThoughts(response: {
+  candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+}): string {
+  const parts = response.candidates?.[0]?.content?.parts || [];
+  return parts
+    .filter((p) => p.thought && typeof p.text === 'string')
+    .map((p) => p.text!.trim())
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function extractGeminiUsage(meta?: {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  totalTokenCount?: number;
+}): CompletionUsage | undefined {
+  if (!meta) return undefined;
+  const promptTokens = Number(meta.promptTokenCount || 0);
+  const completionTokens = Number(meta.candidatesTokenCount || 0);
+  const totalTokens = Number(meta.totalTokenCount || promptTokens + completionTokens);
+  if (totalTokens <= 0) return undefined;
+  return { promptTokens, completionTokens, totalTokens };
+}
+
+async function runGeminiCompletion(params: RunCompletionParams): Promise<RunCompletionResult> {
+  const ai =
+    params.provider.type === 'gemini' && params.provider.apiKey
+      ? new GoogleGenAI({ apiKey: params.provider.apiKey })
+      : getGeminiClient();
+  const model = params.modelId.trim() || 'gemini-4-hydrogen';
+
+  const declarations = toGeminiFunctionDeclarations(params.tools);
+  const contents: Content[] = toGeminiContents(params.history);
+  const toolTraces: ToolCallTrace[] = [];
+
+  const config = buildGeminiConfig(params, declarations);
+  let lastUsage: CompletionUsage | undefined;
+  let reasoningAccum = '';
+
+  // Up to 4 agentic tool-calling hops before final streamed response
+  for (let hop = 0; hop < 4; hop++) {
+    if (declarations.length > 0) {
+      const response = await ai.models.generateContent({
+        model,
+        contents,
+        config,
+      });
+
+      lastUsage = extractGeminiUsage(response.usageMetadata) || lastUsage;
+      const thought = extractGeminiThoughts(response as never);
+      if (thought) {
+        reasoningAccum = [reasoningAccum, thought].filter(Boolean).join('\n\n');
+      }
+
+      const calls = response.functionCalls;
+      if (calls && calls.length > 0) {
+        const modelContent = response.candidates?.[0]?.content;
+        if (modelContent) {
+          contents.push(modelContent);
+        }
+
+        const responseParts = [];
+        for (const call of calls) {
+          const tool = params.tools.find((t) => t.name === call.name);
+          const args = (call.args as Record<string, unknown>) || {};
+          const trace = tool
+            ? await executeToolDefinition({
+                tool,
+                args,
+                userId: params.userId,
+                collectionIds: params.collectionIds,
+              })
+            : {
+                id: call.id || 'unknown',
+                name: call.name || 'unknown',
+                args,
+                result: { error: `Tool "${call.name}" is not enabled.` },
+                durationMs: 0,
+                status: 'error' as const,
+              };
+
+          toolTraces.push(trace);
+          params.callbacks.onToolCall(trace);
+
+          responseParts.push({
+            functionResponse: {
+              id: call.id,
+              name: call.name || 'unknown',
+              response: { result: trace.result },
+            },
+          });
+        }
+
+        contents.push({ role: 'user', parts: responseParts });
+        continue;
+      }
+
+      const finalText = response.text || '';
+      if (reasoningAccum) params.callbacks.onReasoning?.(reasoningAccum);
+      if (finalText) {
+        params.callbacks.onDelta(finalText);
+      }
+      return {
+        content: finalText,
+        reasoning: reasoningAccum || undefined,
+        toolCalls: toolTraces,
+        usage: lastUsage,
+      };
+    }
+
+    // No tools attached: stream directly token by token
+    const stream = await ai.models.generateContentStream({
+      model,
+      contents,
+      config,
+    });
+    let fullText = '';
+    for await (const chunk of stream) {
+      lastUsage = extractGeminiUsage(chunk.usageMetadata) || lastUsage;
+      const thought = extractGeminiThoughts(chunk as never);
+      if (thought) {
+        reasoningAccum += (reasoningAccum ? '\n' : '') + thought;
+      }
+      const delta = chunk.text || '';
+      if (delta) {
+        fullText += delta;
+        params.callbacks.onDelta(delta);
+      }
+    }
+    if (reasoningAccum) params.callbacks.onReasoning?.(reasoningAccum);
+    return {
+      content: fullText,
+      reasoning: reasoningAccum || undefined,
+      toolCalls: toolTraces,
+      usage: lastUsage,
+    };
+  }
+
+  // Fallback final turn if tool hops exhausted
+  const finalConfig = buildGeminiConfig(params, []);
+  const finalResp = await ai.models.generateContent({
+    model,
+    contents,
+    config: finalConfig,
+  });
+  lastUsage = extractGeminiUsage(finalResp.usageMetadata) || lastUsage;
+  const text = finalResp.text || '';
+  if (reasoningAccum) params.callbacks.onReasoning?.(reasoningAccum);
+  if (text) params.callbacks.onDelta(text);
+  return {
+    content: text,
+    reasoning: reasoningAccum || undefined,
+    toolCalls: toolTraces,
+    usage: lastUsage,
+  };
+}
+
+async function runOpenAICompatibleCompletion(
+  params: RunCompletionParams
+): Promise<RunCompletionResult> {
+  const safeBase = validateSafeExternalUrl(params.provider.baseUrl, {
+    allowLocalhostForOllama: true,
+  });
+  const endpoint = `${safeBase.toString().replace(/\/+$/, '')}/chat/completions`;
+
+  const messages: Array<Record<string, unknown>> = [];
+  if (params.systemPrompt.trim()) {
+    messages.push({ role: 'system', content: params.systemPrompt.trim() });
+  }
+  for (const m of params.history) {
+    messages.push({ role: m.role, content: m.content });
+  }
+
+  const openAiTools = params.tools.map((t) => ({
+    type: 'function',
+    function: {
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+    },
+  }));
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (params.provider.apiKey) {
+    headers.Authorization = `Bearer ${params.provider.apiKey}`;
+  }
+
+  const mp = params.modelParams;
+  const extraBody: Record<string, unknown> = {};
+  if (mp) {
+    if (typeof mp.temperature === 'number') extraBody.temperature = mp.temperature;
+    if (typeof mp.topP === 'number') extraBody.top_p = mp.topP;
+    if (typeof mp.maxTokens === 'number') extraBody.max_tokens = mp.maxTokens;
+    if (typeof mp.presencePenalty === 'number') extraBody.presence_penalty = mp.presencePenalty;
+    if (typeof mp.frequencyPenalty === 'number') extraBody.frequency_penalty = mp.frequencyPenalty;
+    if (typeof mp.seed === 'number') extraBody.seed = mp.seed;
+    if (Array.isArray(mp.stopSequences) && mp.stopSequences.length > 0) {
+      extraBody.stop = mp.stopSequences;
+    }
+    if (mp.reasoningEffort && mp.reasoningEffort !== 'off') {
+      extraBody.reasoning_effort = mp.reasoningEffort;
+    }
+    if (mp.customParams && typeof mp.customParams === 'object') {
+      for (const [k, v] of Object.entries(mp.customParams)) {
+        if (!['model', 'messages', 'tools', 'stream'].includes(k)) {
+          extraBody[k] = v;
+        }
+      }
+    }
+  }
+
+  const toolTraces: ToolCallTrace[] = [];
+
+  for (let hop = 0; hop < 4; hop++) {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ...extraBody,
+        model: params.modelId,
+        messages,
+        tools: openAiTools.length > 0 ? openAiTools : undefined,
+        stream: false,
+      }),
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(`OpenAI-compatible endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
+    }
+
+    const data = (await resp.json()) as {
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+      };
+      choices?: Array<{
+        message?: {
+          content?: string | null;
+          reasoning_content?: string | null;
+          reasoning?: string | null;
+          tool_calls?: Array<{
+            id: string;
+            function: { name: string; arguments: string };
+          }>;
+        };
+      }>;
+    };
+
+    const usage: CompletionUsage | undefined = data.usage
+      ? {
+          promptTokens: Number(data.usage.prompt_tokens || 0),
+          completionTokens: Number(data.usage.completion_tokens || 0),
+          totalTokens: Number(
+            data.usage.total_tokens ||
+              Number(data.usage.prompt_tokens || 0) + Number(data.usage.completion_tokens || 0)
+          ),
+        }
+      : undefined;
+
+    const msg = data.choices?.[0]?.message;
+    if (msg?.tool_calls && msg.tool_calls.length > 0) {
+      messages.push({
+        role: 'assistant',
+        content: msg.content || '',
+        tool_calls: msg.tool_calls,
+      });
+
+      for (const tc of msg.tool_calls) {
+        const tool = params.tools.find((t) => t.name === tc.function.name);
+        let parsedArgs: Record<string, unknown> = {};
+        try {
+          parsedArgs = JSON.parse(tc.function.arguments || '{}');
+        } catch {
+          parsedArgs = {};
+        }
+
+        const trace = tool
+          ? await executeToolDefinition({
+              tool,
+              args: parsedArgs,
+              userId: params.userId,
+              collectionIds: params.collectionIds,
+            })
+          : {
+              id: tc.id,
+              name: tc.function.name,
+              args: parsedArgs,
+              result: { error: `Tool "${tc.function.name}" is not enabled.` },
+              durationMs: 0,
+              status: 'error' as const,
+            };
+
+        toolTraces.push(trace);
+        params.callbacks.onToolCall(trace);
+
+        messages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: JSON.stringify(trace.result),
+        });
+      }
+      continue;
+    }
+
+    const parsedThink = extractThinkBlocks(msg?.content || '');
+    const reasoning = [msg?.reasoning_content || msg?.reasoning || '', parsedThink.reasoning]
+      .filter(Boolean)
+      .join('\n\n');
+    const text = parsedThink.content;
+
+    if (reasoning) params.callbacks.onReasoning?.(reasoning);
+    if (text) params.callbacks.onDelta(text);
+    return {
+      content: text,
+      reasoning: reasoning || undefined,
+      toolCalls: toolTraces,
+      usage,
+    };
+  }
+
+  return { content: '', toolCalls: toolTraces };
+}
+
+async function runOllamaCompletion(params: RunCompletionParams): Promise<RunCompletionResult> {
+  const safeBase = validateSafeExternalUrl(params.provider.baseUrl, {
+    allowLocalhostForOllama: true,
+  });
+  const endpoint = `${safeBase.toString().replace(/\/+$/, '')}/api/chat`;
+
+  const messages: Array<Record<string, unknown>> = [];
+  if (params.systemPrompt.trim()) {
+    messages.push({ role: 'system', content: params.systemPrompt.trim() });
+  }
+  for (const m of params.history) {
+    messages.push({ role: m.role, content: m.content });
+  }
+
+  const ollamaTools = params.tools.map((t) => ({
+    type: 'function',
+    function: {
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+    },
+  }));
+
+  const mp = params.modelParams;
+  const options: Record<string, unknown> = {};
+  if (mp) {
+    if (typeof mp.temperature === 'number') options.temperature = mp.temperature;
+    if (typeof mp.topP === 'number') options.top_p = mp.topP;
+    if (typeof mp.topK === 'number') options.top_k = mp.topK;
+    if (typeof mp.maxTokens === 'number') options.num_predict = mp.maxTokens;
+    if (typeof mp.seed === 'number') options.seed = mp.seed;
+    if (Array.isArray(mp.stopSequences) && mp.stopSequences.length > 0) {
+      options.stop = mp.stopSequences;
+    }
+    if (mp.customParams && typeof mp.customParams === 'object') {
+      Object.assign(options, mp.customParams);
+    }
+  }
+
+  const body: Record<string, unknown> = {
+    model: params.modelId,
+    messages,
+    tools: ollamaTools.length > 0 ? ollamaTools : undefined,
+    stream: false,
+  };
+  if (Object.keys(options).length > 0) body.options = options;
+  if (mp?.reasoningEffort && mp.reasoningEffort !== 'off') {
+    body.think = true;
+  }
+
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`Ollama endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const data = (await resp.json()) as {
+    prompt_eval_count?: number;
+    eval_count?: number;
+    message?: {
+      content?: string;
+      thinking?: string;
+      tool_calls?: Array<{ function: { name: string; arguments: Record<string, unknown> } }>;
+    };
+  };
+
+  const toolTraces: ToolCallTrace[] = [];
+  if (data.message?.tool_calls && data.message.tool_calls.length > 0) {
+    for (const tc of data.message.tool_calls) {
+      const tool = params.tools.find((t) => t.name === tc.function.name);
+      if (tool) {
+        const trace = await executeToolDefinition({
+          tool,
+          args: tc.function.arguments || {},
+          userId: params.userId,
+          collectionIds: params.collectionIds,
+        });
+        toolTraces.push(trace);
+        params.callbacks.onToolCall(trace);
+      }
+    }
+  }
+
+  const parsedThink = extractThinkBlocks(data.message?.content || '');
+  const reasoning = [data.message?.thinking || '', parsedThink.reasoning]
+    .filter(Boolean)
+    .join('\n\n');
+  const text = parsedThink.content;
+
+  const usage: CompletionUsage | undefined =
+    typeof data.prompt_eval_count === 'number' || typeof data.eval_count === 'number'
+      ? {
+          promptTokens: Number(data.prompt_eval_count || 0),
+          completionTokens: Number(data.eval_count || 0),
+          totalTokens: Number(data.prompt_eval_count || 0) + Number(data.eval_count || 0),
+        }
+      : undefined;
+
+  if (reasoning) params.callbacks.onReasoning?.(reasoning);
+  if (text) params.callbacks.onDelta(text);
+  return {
+    content: text,
+    reasoning: reasoning || undefined,
+    toolCalls: toolTraces,
+    usage,
+  };
+}
+
+async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunCompletionResult> {
+  const safeBase = validateSafeExternalUrl(params.provider.baseUrl, { requireHttps: true });
+  const endpoint = `${safeBase.toString().replace(/\/+$/, '')}/v1/messages`;
+
+  const mp = params.modelParams;
+  const maxTokens = typeof mp?.maxTokens === 'number' ? mp.maxTokens : 2048;
+  const budget = resolveThinkingBudget(mp);
+
+  const body: Record<string, unknown> = {
+    model: params.modelId,
+    max_tokens: budget && budget >= maxTokens ? budget + 1024 : maxTokens,
+    system: params.systemPrompt || undefined,
+    messages: params.history
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .map((m) => ({ role: m.role, content: m.content })),
+  };
+
+  if (mp) {
+    if (typeof mp.temperature === 'number' && !budget) body.temperature = mp.temperature;
+    if (typeof mp.topP === 'number') body.top_p = mp.topP;
+    if (typeof mp.topK === 'number') body.top_k = mp.topK;
+    if (Array.isArray(mp.stopSequences) && mp.stopSequences.length > 0) {
+      body.stop_sequences = mp.stopSequences;
+    }
+    if (typeof budget === 'number' && budget >= 1024) {
+      body.thinking = { type: 'enabled', budget_tokens: budget };
+    }
+    if (mp.customParams && typeof mp.customParams === 'object') {
+      for (const [k, v] of Object.entries(mp.customParams)) {
+        if (!['model', 'messages', 'system'].includes(k)) {
+          body[k] = v;
+        }
+      }
+    }
+  }
+
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': params.provider.apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`Anthropic endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const data = (await resp.json()) as {
+    usage?: { input_tokens?: number; output_tokens?: number };
+    content?: Array<{ type: string; text?: string; thinking?: string }>;
+  };
+
+  const reasoning = (data.content || [])
+    .filter((b) => b.type === 'thinking' && b.thinking)
+    .map((b) => b.thinking!)
+    .join('\n\n');
+  const text = (data.content || [])
+    .filter((b) => b.type === 'text' && b.text)
+    .map((b) => b.text!)
+    .join('\n');
+
+  const usage: CompletionUsage | undefined = data.usage
+    ? {
+        promptTokens: Number(data.usage.input_tokens || 0),
+        completionTokens: Number(data.usage.output_tokens || 0),
+        totalTokens: Number(data.usage.input_tokens || 0) + Number(data.usage.output_tokens || 0),
+      }
+    : undefined;
+
+  if (reasoning) params.callbacks.onReasoning?.(reasoning);
+  if (text) params.callbacks.onDelta(text);
+  return {
+    content: text,
+    reasoning: reasoning || undefined,
+    toolCalls: [],
+    usage,
+  };
+}
+
+export async function discoverProviderModels(
+  provider: ProviderRecord
+): Promise<{ ok: boolean; models: string[]; message: string }> {
+  if (provider.type === 'gemini-builtin') {
+    const models = provider.models.length > 0 ? provider.models : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+    return {
+      ok: true,
+      models,
+      message: `Built-in Gemini server SDK is ready with ${models.length} active model(s).`,
+    };
+  }
+
+  try {
+    const safeBase = validateSafeExternalUrl(provider.baseUrl, {
+      allowLocalhostForOllama:
+        provider.type === 'ollama' ||
+        provider.type === 'openai-compatible' ||
+        provider.type === 'anthropic',
+      requireHttps: provider.type === 'gemini',
+    });
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 7000);
+    try {
+      if (provider.type === 'ollama') {
+        const resp = await fetch(`${safeBase.toString().replace(/\/+$/, '')}/api/tags`, {
+          signal: controller.signal,
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = (await resp.json()) as { models?: Array<{ name: string }> };
+        const models = (data.models || []).map((m) => m.name).filter(Boolean);
+        return {
+          ok: true,
+          models: models.length > 0 ? models : provider.models,
+          message: `Connected to Ollama (${models.length} local models discovered).`,
+        };
+      }
+
+      if (provider.type === 'openai-compatible') {
+        const headers: Record<string, string> = {};
+        if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
+        const resp = await fetch(`${safeBase.toString().replace(/\/+$/, '')}/models`, {
+          headers,
+          signal: controller.signal,
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = (await resp.json()) as { data?: Array<{ id: string }> };
+        const models = (data.data || []).map((m) => m.id).filter(Boolean).slice(0, 60);
+        return {
+          ok: true,
+          models: models.length > 0 ? models : provider.models,
+          message: `Connected to OpenAI-compatible API (${models.length} models found).`,
+        };
+      }
+
+      if (provider.type === 'gemini') {
+        if (!provider.apiKey) {
+          return {
+            ok: true,
+            models: provider.models,
+            message: 'Gemini API provider saved (add an API key to sync remote models).',
+          };
+        }
+        const resp = await fetch(
+          `${safeBase.toString().replace(/\/+$/, '')}/v1beta/models?key=${encodeURIComponent(provider.apiKey)}`,
+          { signal: controller.signal }
+        );
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = (await resp.json()) as {
+          models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+        };
+        const models = (data.models || [])
+          .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+          .map((m) => (m.name || '').replace(/^models\//, ''))
+          .filter(Boolean)
+          .slice(0, 40);
+        return {
+          ok: true,
+          models: models.length > 0 ? models : provider.models,
+          message: `Connected to Google Gemini API (${models.length} models discovered).`,
+        };
+      }
+
+      // Anthropic: attempt GET /v1/models when API key is configured
+      if (provider.type === 'anthropic' && provider.apiKey) {
+        const resp = await fetch(`${safeBase.toString().replace(/\/+$/, '')}/v1/models`, {
+          headers: {
+            'x-api-key': provider.apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          signal: controller.signal,
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as { data?: Array<{ id: string }> };
+          const models = (data.data || []).map((m) => m.id).filter(Boolean).slice(0, 40);
+          if (models.length > 0) {
+            return {
+              ok: true,
+              models,
+              message: `Connected to Anthropic API (${models.length} models discovered).`,
+            };
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        models: provider.models,
+        message: 'Anthropic endpoint validated.',
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      models: provider.models,
+      message: err instanceof Error ? err.message : 'Unable to reach provider endpoint.',
+    };
+  }
+}

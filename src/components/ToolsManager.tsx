@@ -1,0 +1,672 @@
+import React, { useState } from 'react';
+import { Code2, Pencil, Play, Plus, Trash2, Webhook, X } from 'lucide-react';
+import { api } from '../services/api';
+import type { PublicUser, ToolCallTrace, ToolDefinition } from '../types';
+
+interface ToolsManagerProps {
+  user: PublicUser;
+  tools: ToolDefinition[];
+  onRefreshTools: () => Promise<void>;
+}
+
+const DEFAULT_PYTHON_TEMPLATE = `import math
+
+class Tools:
+    def compute_compound_growth(self, principal: float, annual_rate_pct: float, years: int = 5) -> dict:
+        """Calculate compound growth and total interest over a period of years."""
+        rate = annual_rate_pct / 100.0
+        final_amount = principal * math.pow(1.0 + rate, years)
+        return {
+            "principal": principal,
+            "annual_rate_pct": annual_rate_pct,
+            "years": years,
+            "final_amount": round(final_amount, 2),
+            "total_gain": round(final_amount - principal, 2),
+        }
+`;
+
+const DEFAULT_PARAMS_TEMPLATE = JSON.stringify(
+  {
+    type: 'object',
+    properties: {
+      query: {
+        type: 'string',
+        description: 'Input query to send to the webhook',
+      },
+    },
+    required: ['query'],
+  },
+  null,
+  2
+);
+
+function buildSampleArgs(tool: ToolDefinition | undefined): string {
+  if (!tool) return '{}';
+  const sample: Record<string, unknown> = {};
+  for (const [k, prop] of Object.entries(tool.parameters.properties || {})) {
+    if (tool.name === 'analyze_numeric_series' && k === 'numbers') {
+      sample[k] = [12, 18, 25, 31, 44];
+    } else if (tool.name === 'analyze_numeric_series' && k === 'label') {
+      sample[k] = 'latency_ms';
+    } else if (tool.name === 'calculate_expression' && k === 'expression') {
+      sample[k] = '(128 * 4) + sqrt(144)';
+    } else if (tool.name === 'search_knowledge_base' && k === 'query') {
+      sample[k] = 'OpenWebUI Python tools and tenant API';
+    } else if (tool.name === 'search_knowledge_base' && k === 'topK') {
+      sample[k] = 4;
+    } else if (tool.name === 'get_current_datetime' && k === 'timeZone') {
+      sample[k] = 'Asia/Jakarta';
+    } else if (tool.name === 'format_and_validate_json' && k === 'jsonString') {
+      sample[k] = '{"service":"arahint","python_tools":true}';
+    } else if (prop.type === 'array') {
+      sample[k] = [10, 20, 30];
+    } else if (prop.type === 'number') {
+      sample[k] = 5;
+    } else if (prop.type === 'boolean') {
+      sample[k] = true;
+    } else if (prop.type === 'object') {
+      sample[k] = {};
+    } else {
+      sample[k] = 'sample';
+    }
+  }
+  return JSON.stringify(sample, null, 2);
+}
+
+export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefreshTools }) => {
+  const isAdmin = user.role === 'admin';
+  const [selectedToolId, setSelectedToolId] = useState<string>(tools[0]?.id || '');
+  const [testArgsJson, setTestArgsJson] = useState(() => buildSampleArgs(tools[0]));
+  const [running, setRunning] = useState(false);
+  const [lastTrace, setLastTrace] = useState<ToolCallTrace | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Create / Edit Python Tool Modal
+  const [showPythonModal, setShowPythonModal] = useState(false);
+  const [editingPythonId, setEditingPythonId] = useState<string | null>(null);
+  const [pyName, setPyName] = useState('');
+  const [pyDescription, setPyDescription] = useState('');
+  const [pyCode, setPyCode] = useState(DEFAULT_PYTHON_TEMPLATE);
+  const [savingPy, setSavingPy] = useState(false);
+
+  // Create Webhook Tool Modal
+  const [showWebhookModal, setShowWebhookModal] = useState(false);
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [webhookMethod, setWebhookMethod] = useState<'POST' | 'GET'>('POST');
+  const [paramsText, setParamsText] = useState(DEFAULT_PARAMS_TEMPLATE);
+
+  const selectedTool = tools.find((t) => t.id === selectedToolId) || tools[0] || null;
+
+  const handleSelectTool = (tool: ToolDefinition) => {
+    setSelectedToolId(tool.id);
+    setLastTrace(null);
+    setError(null);
+    setTestArgsJson(buildSampleArgs(tool));
+  };
+
+  const handleToggleEnabled = async (tool: ToolDefinition) => {
+    if (!isAdmin) return;
+    setError(null);
+    try {
+      await api.updateTool(tool.id, { enabled: !tool.enabled });
+      await onRefreshTools();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update tool.');
+    }
+  };
+
+  const handleDeleteTool = async (toolId: string) => {
+    if (!isAdmin) return;
+    setError(null);
+    try {
+      await api.deleteTool(toolId);
+      await onRefreshTools();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete tool.');
+    }
+  };
+
+  const handleRunTool = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedTool) return;
+    setError(null);
+    let parsedArgs: Record<string, unknown>;
+    try {
+      parsedArgs = JSON.parse(testArgsJson || '{}');
+    } catch {
+      setError('Arguments must be valid JSON.');
+      return;
+    }
+
+    setRunning(true);
+    try {
+      const { trace } = await api.executeTool(selectedTool.id, parsedArgs);
+      setLastTrace(trace);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Execution failed.');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const openCreatePython = () => {
+    setEditingPythonId(null);
+    setPyName('');
+    setPyDescription('');
+    setPyCode(DEFAULT_PYTHON_TEMPLATE);
+    setError(null);
+    setShowPythonModal(true);
+  };
+
+  const openEditPython = (tool: ToolDefinition) => {
+    setEditingPythonId(tool.id);
+    setPyName(tool.name);
+    setPyDescription(tool.description);
+    setPyCode(tool.pythonCode || DEFAULT_PYTHON_TEMPLATE);
+    setError(null);
+    setShowPythonModal(true);
+  };
+
+  const handleSavePythonTool = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSavingPy(true);
+    try {
+      let saved: ToolDefinition;
+      if (editingPythonId) {
+        const res = await api.updateTool(editingPythonId, {
+          name: pyName.trim() || undefined,
+          description: pyDescription.trim() || undefined,
+          pythonCode: pyCode,
+        });
+        saved = res.tool;
+      } else {
+        const res = await api.createPythonTool({
+          name: pyName.trim() || undefined,
+          description: pyDescription.trim() || undefined,
+          pythonCode: pyCode,
+        });
+        saved = res.tool;
+      }
+      await onRefreshTools();
+      handleSelectTool(saved);
+      setShowPythonModal(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save Python tool.');
+    } finally {
+      setSavingPy(false);
+    }
+  };
+
+  const handleCreateWebhookTool = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    let parsedSchema;
+    try {
+      parsedSchema = JSON.parse(paramsText);
+    } catch {
+      setError('Parameters schema must be valid JSON.');
+      return;
+    }
+    try {
+      const { tool } = await api.createWebhookTool({
+        name: name.trim(),
+        description: description.trim(),
+        webhookUrl: webhookUrl.trim(),
+        webhookMethod,
+        parameters: parsedSchema,
+      });
+      await onRefreshTools();
+      handleSelectTool(tool);
+      setShowWebhookModal(false);
+      setName('');
+      setDescription('');
+      setWebhookUrl('');
+      setParamsText(DEFAULT_PARAMS_TEMPLATE);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to register webhook tool.');
+    }
+  };
+
+  return (
+    <div className="flex-1 overflow-y-auto bg-white dark:bg-zinc-950 p-6">
+      <div className="max-w-6xl mx-auto space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-zinc-800">
+          <div>
+            <h1 className="font-display text-xl font-bold text-slate-900 dark:text-zinc-100">
+              Tools Registry (Python 3 &amp; Webhooks)
+            </h1>
+            <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
+              {tools.filter((t) => t.enabled).length} of {tools.length} tools active · Supports
+              OpenWebUI-style Python <code className="font-mono">class Tools:</code> scripts
+              executed natively on the host server.
+            </p>
+          </div>
+          {isAdmin && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={openCreatePython}
+                className="flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-2 text-xs font-medium cursor-pointer"
+              >
+                <Code2 className="w-3.5 h-3.5" />
+                <span>New Python Tool</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowWebhookModal(true)}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-900 text-slate-700 dark:text-zinc-200 px-3.5 py-2 text-xs font-medium cursor-pointer"
+              >
+                <Webhook className="w-3.5 h-3.5" />
+                <span>Webhook Tool</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-2.5 text-xs text-red-700 dark:text-red-300"
+          >
+            {error}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Tools List */}
+          <div className="lg:col-span-6 divide-y divide-slate-200/80 dark:divide-zinc-800 rounded-xl border border-slate-200 dark:border-zinc-800 overflow-hidden">
+            {tools.map((tool) => {
+              const active = selectedTool?.id === tool.id;
+              return (
+                <div
+                  key={tool.id}
+                  className={`flex items-start justify-between gap-3 p-4 transition-colors ${
+                    active
+                      ? 'bg-blue-50/60 dark:bg-blue-950/25'
+                      : 'bg-white dark:bg-zinc-950 hover:bg-slate-50 dark:hover:bg-zinc-900/60'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTool(tool)}
+                    className="flex-1 text-left min-w-0 cursor-pointer"
+                  >
+                    <p className="font-mono text-xs font-semibold text-slate-900 dark:text-zinc-100 truncate">
+                      {tool.name}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
+                      {tool.description}
+                    </p>
+                    <p className="mt-1.5 text-[11px] text-slate-500 dark:text-zinc-500">
+                      {tool.kind === 'python'
+                        ? `Python 3 (Tools.${tool.pythonEntrypoint || tool.name})`
+                        : tool.kind === 'builtin'
+                          ? 'Built-in Host Tool'
+                          : `Webhook (${tool.webhookMethod})`}{' '}
+                      · {tool.enabled ? 'Enabled' : 'Disabled'}
+                    </p>
+                  </button>
+                  {isAdmin && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-zinc-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={tool.enabled}
+                          onChange={() => void handleToggleEnabled(tool)}
+                          aria-label={`Enable ${tool.name}`}
+                          className="rounded border-slate-300 text-blue-600"
+                        />
+                      </label>
+                      {tool.kind === 'python' && (
+                        <button
+                          type="button"
+                          onClick={() => openEditPython(tool)}
+                          aria-label={`Edit Python tool ${tool.name}`}
+                          className="p-1.5 rounded text-slate-400 hover:text-blue-600 cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {tool.kind !== 'builtin' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteTool(tool.id)}
+                          aria-label={`Delete tool ${tool.name}`}
+                          className="p-1.5 rounded text-slate-400 hover:text-red-600 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Interactive Test Runner */}
+          <div className="lg:col-span-6">
+            {selectedTool ? (
+              <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-900/60 p-5 space-y-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h2 className="font-mono text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                      Test Sandbox · {selectedTool.name}
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
+                      {selectedTool.kind === 'python'
+                        ? 'Executes inside an isolated Python 3 process on the host server with stripped secrets and restricted stdlib.'
+                        : 'Execute this tool directly on the Express host server to verify JSON schema parameters and output.'}
+                    </p>
+                  </div>
+                </div>
+
+                {selectedTool.kind === 'python' && selectedTool.pythonCode && (
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
+                      Python Source (OpenWebUI class Tools)
+                    </p>
+                    <pre className="p-3 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-950 text-slate-100 overflow-x-auto max-h-48 text-[11px] font-mono leading-relaxed">
+                      {selectedTool.pythonCode}
+                    </pre>
+                  </div>
+                )}
+
+                <form onSubmit={handleRunTool} className="space-y-3">
+                  <div>
+                    <label
+                      htmlFor="tool-args-json"
+                      className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5"
+                    >
+                      JSON Arguments
+                    </label>
+                    <textarea
+                      id="tool-args-json"
+                      rows={5}
+                      value={testArgsJson}
+                      onChange={(e) => setTestArgsJson(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 p-3 text-xs font-mono text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={running}
+                    className="flex items-center gap-2 rounded-lg bg-slate-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-50 px-4 py-2 text-xs font-medium cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>{running ? 'Running...' : 'Execute Tool'}</span>
+                  </button>
+                </form>
+
+                {lastTrace && (
+                  <div className="pt-3 border-t border-slate-200 dark:border-zinc-800 space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-slate-800 dark:text-zinc-200">
+                        Execution Result ({lastTrace.status})
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                        {lastTrace.durationMs}ms
+                      </span>
+                    </div>
+                    <pre className="p-3 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 overflow-x-auto text-xs font-mono text-slate-800 dark:text-zinc-200">
+                      {JSON.stringify(lastTrace.result, null, 2)}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">Select a tool to test it.</p>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Create / Edit OpenWebUI Python Tool Modal */}
+      {showPythonModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="python-tool-modal-title"
+        >
+          <div className="w-full max-w-2xl rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-xl my-8">
+            <div className="flex items-center justify-between">
+              <h2
+                id="python-tool-modal-title"
+                className="font-display text-base font-semibold text-slate-900 dark:text-zinc-100"
+              >
+                {editingPythonId ? 'Edit OpenWebUI Python Tool' : 'Author OpenWebUI Python Tool'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowPythonModal(false)}
+                aria-label="Close modal"
+                className="p-1.5 rounded text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
+              Define a Python <code className="font-mono">class Tools:</code> with type-annotated
+              methods. Parameter schemas and docstrings are automatically extracted for LLM tool
+              calling. Allowed stdlib: math, statistics, json, re, datetime, hashlib, base64,
+              decimal, collections, itertools.
+            </p>
+
+            <form onSubmit={handleSavePythonTool} className="mt-4 space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="py-tool-name"
+                    className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                  >
+                    Tool Identifier (optional — auto-detected from method)
+                  </label>
+                  <input
+                    id="py-tool-name"
+                    type="text"
+                    value={pyName}
+                    onChange={(e) => setPyName(e.target.value)}
+                    placeholder="compute_compound_growth"
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="py-tool-desc"
+                    className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                  >
+                    Description Override (optional)
+                  </label>
+                  <input
+                    id="py-tool-desc"
+                    type="text"
+                    value={pyDescription}
+                    onChange={(e) => setPyDescription(e.target.value)}
+                    placeholder="Auto-extracted from Python docstring"
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="py-tool-code"
+                  className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                >
+                  Python Source Code
+                </label>
+                <textarea
+                  id="py-tool-code"
+                  rows={13}
+                  value={pyCode}
+                  onChange={(e) => setPyCode(e.target.value)}
+                  required
+                  spellCheck={false}
+                  className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-slate-950 text-slate-100 p-3.5 text-xs font-mono leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-600/40"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowPythonModal(false)}
+                  className="rounded-lg border border-slate-200 dark:border-zinc-700 px-4 py-2 text-xs font-medium cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingPy}
+                  className="flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-4 py-2 text-xs font-medium cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{savingPy ? 'Validating...' : 'Save Python Tool'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Create Custom Webhook Tool Modal */}
+      {showWebhookModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="create-tool-title"
+        >
+          <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h2
+                id="create-tool-title"
+                className="font-display text-base font-semibold text-slate-900 dark:text-zinc-100"
+              >
+                Register Custom Webhook Tool
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowWebhookModal(false)}
+                aria-label="Close modal"
+                className="p-1.5 rounded text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateWebhookTool} className="mt-4 space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label
+                    htmlFor="tool-name"
+                    className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                  >
+                    Function Name
+                  </label>
+                  <input
+                    id="tool-name"
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="lookup_inventory"
+                    required
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="tool-method"
+                    className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                  >
+                    HTTP Method
+                  </label>
+                  <select
+                    id="tool-method"
+                    value={webhookMethod}
+                    onChange={(e) => setWebhookMethod(e.target.value as 'POST' | 'GET')}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
+                  >
+                    <option value="POST">POST</option>
+                    <option value="GET">GET</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="tool-desc"
+                  className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                >
+                  Description
+                </label>
+                <input
+                  id="tool-desc"
+                  type="text"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Query external REST webhook for structured records"
+                  required
+                  className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="tool-url"
+                  className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                >
+                  Webhook Endpoint URL (SSRF-validated)
+                </label>
+                <input
+                  id="tool-url"
+                  type="url"
+                  value={webhookUrl}
+                  onChange={(e) => setWebhookUrl(e.target.value)}
+                  placeholder="https://api.example.com/webhooks/tool"
+                  required
+                  className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs font-mono"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="tool-schema"
+                  className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                >
+                  JSON Schema Parameters
+                </label>
+                <textarea
+                  id="tool-schema"
+                  rows={6}
+                  value={paramsText}
+                  onChange={(e) => setParamsText(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 p-3 text-xs font-mono"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowWebhookModal(false)}
+                  className="rounded-lg border border-slate-200 dark:border-zinc-700 px-4 py-2 text-xs font-medium cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-xs font-medium cursor-pointer"
+                >
+                  Save Tool
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

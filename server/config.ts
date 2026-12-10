@@ -1,0 +1,65 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+
+export interface ServerConfig {
+  port: number;
+  dataDir: string;
+  uploadsDir: string;
+  dbPath: string;
+  authSecret: string;
+  adminBootstrapPasscode: string;
+  geminiApiKey: string;
+  prometheusScrapeToken: string;
+  allowedSqliteDirs: string[];
+  s3: {
+    endpoint: string;
+    region: string;
+    bucket: string;
+    accessKeyId: string;
+    secretAccessKey: string;
+    forcePathStyle: boolean;
+  };
+}
+
+// Ephemeral in-memory fallback secret if AUTH_SECRET env var is not configured
+const fallbackSecret = crypto.randomBytes(32).toString('hex');
+
+function cleanEnv(raw: string | undefined): string {
+  if (!raw) return '';
+  const trimmed = raw.trim().replace(/^["'](.*)["']$/, '$1').trim();
+  if (!trimmed || trimmed === '""' || trimmed === "''" || /^MY_[A-Z0-9_]+$/.test(trimmed)) return '';
+  return trimmed;
+}
+
+export function loadConfig(): ServerConfig {
+  const dataDir = path.resolve(process.cwd(), cleanEnv(process.env.DATA_DIR) || './data');
+  const uploadsDir = path.resolve(dataDir, 'uploads');
+  const dbPath = path.resolve(dataDir, 'opendeck.sqlite');
+  const extraSqliteDirs = cleanEnv(process.env.ALLOWED_SQLITE_DIRS)
+    .split(',')
+    .map((d) => d.trim())
+    .filter(Boolean)
+    .map((d) => path.resolve(d));
+
+  return {
+    port: Number(cleanEnv(process.env.PORT)) || 3000,
+    dataDir,
+    uploadsDir,
+    dbPath,
+    authSecret: cleanEnv(process.env.AUTH_SECRET) || fallbackSecret,
+    adminBootstrapPasscode: cleanEnv(process.env.OPENDECK_ADMIN_BOOTSTRAP_PASSCODE),
+    geminiApiKey: cleanEnv(process.env.GEMINI_API_KEY),
+    prometheusScrapeToken: cleanEnv(process.env.PROMETHEUS_SCRAPE_TOKEN),
+    allowedSqliteDirs: [dataDir, ...extraSqliteDirs],
+    s3: {
+      endpoint: cleanEnv(process.env.S3_ENDPOINT),
+      region: cleanEnv(process.env.S3_REGION) || 'us-east-1',
+      bucket: cleanEnv(process.env.S3_BUCKET),
+      accessKeyId: cleanEnv(process.env.S3_ACCESS_KEY_ID),
+      secretAccessKey: cleanEnv(process.env.S3_SECRET_ACCESS_KEY),
+      forcePathStyle: (cleanEnv(process.env.S3_FORCE_PATH_STYLE) || 'true') !== 'false',
+    },
+  };
+}
+
+export const config = loadConfig();
