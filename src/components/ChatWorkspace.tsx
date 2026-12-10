@@ -47,19 +47,19 @@ interface ChatWorkspaceProps {
 
 const STARTER_PROMPTS = [
   {
-    title: 'Query host deployment docs (RAG)',
+    title: 'Ringkas panduan & dokumen tim',
     prompt:
-      'Summarize how Arahint Intelligence (AI) handles Admin-controlled model ACLs, Python tools, and tenant provisioning based on the knowledge base.',
+      'Summarize how Arahint Intelligence (AI) manages model access, custom actions, and team accounts based on our documents.',
   },
   {
-    title: 'Run Python 3 analytics tool',
+    title: 'Analisis tren angka otomatis',
     prompt:
-      'Use the analyze_numeric_series Python tool on [12, 18, 25, 31, 44] with label "api_latency_ms" and explain the summary statistics.',
+      'Use the analyze_numeric_series tool on [12, 18, 25, 31, 44] with label "monthly_sales" and explain the summary in simple language.',
   },
   {
-    title: 'Design an Express + React feature',
+    title: 'Buat ringkasan laporan bisnis',
     prompt:
-      'Draft a clean Express middleware pattern in TypeScript for rate-limiting per-user Bearer API tokens with sliding window counters.',
+      'Buatkan format laporan mingguan singkat untuk memantau pertumbuhan omzet, pelanggan baru, dan tagihan yang jatuh tempo.',
   },
 ];
 
@@ -592,7 +592,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             ) : (
               <>
                 {profileModels.length > 0 && (
-                  <optgroup label="Mapped Model Profiles (Knowledge + Tools + Skills)">
+                  <optgroup label="Custom AI Assistants (Documents + Actions + Guides)">
                     {profileModels.map((m) => (
                       <option key={`profile::${m.id}`} value={modelOptionValue(m)}>
                         {m.name} ({m.id})
@@ -601,7 +601,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   </optgroup>
                 )}
                 {pipeModels.length > 0 && (
-                  <optgroup label="OpenWebUI Python Pipe Functions">
+                  <optgroup label="Custom AI Workflows">
                     {pipeModels.map((m) => (
                       <option key={`pipe::${m.id}`} value={modelOptionValue(m)}>
                         {m.name}
@@ -610,7 +610,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   </optgroup>
                 )}
                 {baseModels.length > 0 && (
-                  <optgroup label="Authorized Base Models">
+                  <optgroup label="Standard AI Models">
                     {baseModels.map((m) => (
                       <option key={`base::${m.providerId}::${m.id}`} value={modelOptionValue(m)}>
                         {m.id} · {m.providerName}
@@ -639,7 +639,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               }`}
             >
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>Skills</span>
+              <span>Guides</span>
               {activeSkillIds.length > 0 && (
                 <span className="font-mono tabular-nums">({activeSkillIds.length})</span>
               )}
@@ -711,7 +711,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               }`}
             >
               <BookOpen className="w-3.5 h-3.5 shrink-0" />
-              <span>Knowledge</span>
+              <span>Documents</span>
               {activeCollectionIds.length > 0 && (
                 <span className="font-mono tabular-nums">({activeCollectionIds.length})</span>
               )}
@@ -721,7 +721,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               <div className="absolute left-0 mt-1.5 w-72 z-30 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3 shadow-lg">
                 <div className="flex items-center justify-between mb-2">
                   <p className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
-                    Attach RAG Collections
+                    Attach Document Folders
                   </p>
                   <button
                     type="button"
@@ -785,7 +785,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               }`}
             >
               <Wrench className="w-3.5 h-3.5 shrink-0" />
-              <span>Tools</span>
+              <span>Actions</span>
               {activeToolIds.length > 0 && (
                 <span className="font-mono tabular-nums">({activeToolIds.length})</span>
               )}
@@ -851,7 +851,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             }`}
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Parameters</span>
+            <span className="hidden sm:inline">Reply Settings</span>
             {activeParamCount > 0 && (
               <span className="font-mono tabular-nums">({activeParamCount})</span>
             )}
@@ -896,8 +896,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <p className="text-xs sm:text-sm text-slate-500 dark:text-zinc-400">
                   Think deeper. Automate everything. · {selectedModelEntry?.name || 'Model'}
                   {selectedModelEntry?.isProfile ? ` (${selectedModelEntry.baseModelId})` : ''} ·{' '}
-                  {activeSkillIds.length} skills · {activeCollectionIds.length} RAG ·{' '}
-                  {activeToolIds.length} tools
+                  {activeSkillIds.length} guides · {activeCollectionIds.length} document folders ·{' '}
+                  {activeToolIds.length} actions
                 </p>
               </div>
 

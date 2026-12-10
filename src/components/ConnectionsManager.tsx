@@ -272,11 +272,10 @@ export const ConnectionsManager: React.FC<ConnectionsManagerProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-zinc-800">
           <div>
             <h1 className="font-display text-xl font-bold text-slate-900 dark:text-zinc-100">
-              AI Backends & Compatibility
+              AI Service Connections
             </h1>
             <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-              Connect OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek, Groq, xAI, Mistral,
-              Together, Ollama, LM Studio, or any vLLM / LiteLLM OpenAI-compatible server.
+              Connect your preferred AI services — including OpenAI, Claude, Gemini, DeepSeek, Groq, or private local models running on your own machine.
             </p>
           </div>
           <button

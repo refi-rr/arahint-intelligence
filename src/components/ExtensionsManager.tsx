@@ -357,11 +357,10 @@ export const ExtensionsManager: React.FC<ExtensionsManagerProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-zinc-800">
           <div>
             <h1 className="font-display text-xl font-bold text-slate-900 dark:text-zinc-100">
-              Skills &amp; OpenWebUI Functions
+              Reusable Guides &amp; Custom Extensions
             </h1>
             <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-              Create reusable Markdown instruction Skills and host-sandboxed Python Functions
-              (Filter inlet/outlet middleware, Pipe virtual models, and Message Action buttons).
+              Create reusable instruction guides for your team and custom reply helpers that format answers or add quick action buttons under messages.
             </p>
           </div>
           {isAdmin && (

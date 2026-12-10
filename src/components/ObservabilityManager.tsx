@@ -148,10 +148,10 @@ export const ObservabilityManager: React.FC = () => {
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 dark:border-zinc-800 pb-5">
           <div className="space-y-1">
             <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-950 dark:text-zinc-50">
-              Observability &amp; Audit Trail
+              Activity Log &amp; System Health
             </h1>
             <p className="text-sm text-slate-600 dark:text-zinc-400">
-              Live Prometheus 0.0.4 metrics exposition for Grafana/SRE monitoring alongside a forensic, SIEM-exportable application audit trail.
+              View live server health statistics and a complete, searchable history of every user and AI activity.
             </p>
           </div>
 
@@ -166,7 +166,7 @@ export const ObservabilityManager: React.FC = () => {
                     : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
                 }`}
               >
-                Prometheus Metrics
+                System Health &amp; Metrics
               </button>
               <button
                 type="button"
@@ -177,7 +177,7 @@ export const ObservabilityManager: React.FC = () => {
                     : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
                 }`}
               >
-                Audit Trail ({stats?.totalEvents ?? totalLogs})
+                Activity History ({stats?.totalEvents ?? totalLogs})
               </button>
             </div>
             <button

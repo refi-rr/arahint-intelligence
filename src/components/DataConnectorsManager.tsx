@@ -274,10 +274,10 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 dark:border-zinc-800 pb-5">
           <div className="space-y-1">
             <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-950 dark:text-zinc-50">
-              Data Connectors &amp; Intent Router
+              Connected Data &amp; Smart Search
             </h1>
             <p className="text-sm text-slate-600 dark:text-zinc-400">
-              Connect PostgreSQL, MySQL, ClickHouse, SQLite, MongoDB, Redis, Elasticsearch, GraphQL, Prometheus, S3 Data Lake, or SaaS REST APIs in strict read-only mode.
+              Ask business questions directly across your databases, cloud files, and apps. All connections are view-only so your original records stay untouched.
             </p>
           </div>
 
@@ -292,7 +292,7 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                     : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
                 }`}
               >
-                Smart Intent Query
+                Ask Your Data
               </button>
               <button
                 type="button"
@@ -303,7 +303,7 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                     : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
                 }`}
               >
-                Integration Catalog ({presets.length})
+                App &amp; Data Catalog ({presets.length})
               </button>
               <button
                 type="button"
@@ -325,7 +325,7 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                     : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
                 }`}
               >
-                Read-Only Console
+                Data Explorer
               </button>
             </div>
             {isAdmin && (
@@ -379,7 +379,7 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                 <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-zinc-400">
                   <Lock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   <span>
-                    All database connections enforce strict Read-Only transactions · Chat LLMs also access these sources automatically
+                    Safe view-only mode is always active · AI Chat can also answer from these connected sources automatically
                   </span>
                 </div>
                 <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400">

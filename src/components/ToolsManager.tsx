@@ -236,12 +236,10 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-zinc-800">
           <div>
             <h1 className="font-display text-xl font-bold text-slate-900 dark:text-zinc-100">
-              Tools Registry (Python 3 &amp; Webhooks)
+              Custom Actions &amp; Automation Helpers
             </h1>
             <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-              {tools.filter((t) => t.enabled).length} of {tools.length} tools active · Supports
-              OpenWebUI-style Python <code className="font-mono">class Tools:</code> scripts
-              executed natively on the host server.
+              {tools.filter((t) => t.enabled).length} of {tools.length} actions active · Give AI assistants the ability to run calculations, search data, or trigger external apps.
             </p>
           </div>
           {isAdmin && (

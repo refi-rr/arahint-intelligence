@@ -6,8 +6,10 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
+    "start:backend": "API_ONLY=true PORT=3000 NODE_ENV=production tsx server.ts",
+    "start:frontend": "FRONTEND_PORT=8120 BACKEND_URL=http://127.0.0.1:3000 tsx deploy/frontend-host-server.ts",
     "build": "vite build",
-    "preview": "vite preview",
+    "preview": "vite preview --port 8120 --host 0.0.0.0",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

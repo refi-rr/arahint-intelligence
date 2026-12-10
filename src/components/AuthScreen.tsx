@@ -113,8 +113,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               Think deeper. Automate everything. Own it all.
             </p>
             <p className="text-sm leading-relaxed text-slate-600 dark:text-zinc-400 max-w-md">
-              Every AI model, your private knowledge, enterprise guardrails, and visual workflow
-              automation — unified in one workspace on your own server.
+              Every AI model, your team documents, safety controls, and visual workflow automation
+              — unified in one workspace on your own server.
             </p>
             <dl className="grid grid-cols-2 gap-5 pt-4 border-t border-slate-200 dark:border-zinc-800 text-xs">
               <div>
@@ -122,7 +122,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   Built for clarity.
                 </dt>
                 <dd className="mt-1 text-slate-600 dark:text-zinc-400 leading-relaxed">
-                  Chat, RAG, Skills, Python tools, and n8n-style visual automation in one place.
+                  Chat, document search, custom actions, and visual automation in one place.
                 </dd>
               </div>
               <div>
@@ -130,7 +130,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   Private by design.
                 </dt>
                 <dd className="mt-1 text-slate-600 dark:text-zinc-400 leading-relaxed">
-                  Admin-governed models, PII masking, token quotas, and an instant kill switch.
+                  Admin-managed models, sensitive data protection, usage limits, and an emergency pause switch.
                 </dd>
               </div>
             </dl>
@@ -247,9 +247,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 >
                   <span>
                     {submitting
-                      ? 'Authenticating...'
+                      ? 'Signing in...'
                       : mode === 'setup'
-                        ? 'Claim Host Admin & Launch'
+                        ? 'Create Admin Account & Launch'
                         : 'Sign In'}
                   </span>
                   <ArrowRight className="w-4 h-4" aria-hidden="true" />
@@ -258,8 +258,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
               <p className="mt-4 text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
                 {mode === 'setup'
-                  ? 'First-run initialization locks automatically once claimed. Passwords are salted and hashed with scrypt on the host server.'
-                  : 'User accounts and API keys are provisioned exclusively by your Host Administrator.'}
+                  ? 'Initial admin setup locks automatically once completed. Your password is encrypted and stored safely on your server.'
+                  : 'Team accounts and access keys are managed by your workspace administrator.'}
               </p>
             </div>
           </section>

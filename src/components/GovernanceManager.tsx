@@ -273,11 +273,10 @@ export const GovernanceManager: React.FC<GovernanceManagerProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-zinc-800">
           <div>
             <h1 className="font-display text-xl font-bold text-slate-900 dark:text-zinc-100">
-              AI Governance &amp; Safety Control Plane
+              Safety Rules &amp; Usage Limits
             </h1>
             <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-              Monitor token consumption, enforce daily/monthly token limits, configure Guardrails &amp;
-              PII / Custom Masking, and control the emergency AI Kill Switch.
+              Track team usage, set daily or monthly limits, hide sensitive personal data automatically, and pause AI replies when needed.
             </p>
           </div>
           <button
@@ -302,7 +301,7 @@ export const GovernanceManager: React.FC<GovernanceManagerProps> = ({
             }`}
           >
             <Activity className="w-3.5 h-3.5" />
-            <span>Token Usage &amp; Limits</span>
+            <span>Usage &amp; Quotas</span>
           </button>
           {isAdmin && (
             <>
@@ -316,7 +315,7 @@ export const GovernanceManager: React.FC<GovernanceManagerProps> = ({
                 }`}
               >
                 <EyeOff className="w-3.5 h-3.5" />
-                <span>Guardrails &amp; PII Masking</span>
+                <span>Safety Filter &amp; Data Privacy</span>
               </button>
               <button
                 type="button"
@@ -329,7 +328,7 @@ export const GovernanceManager: React.FC<GovernanceManagerProps> = ({
               >
                 <AlertOctagon className="w-3.5 h-3.5" />
                 <span>
-                  Kill Switch{killSwitch?.globalEnabled ? ' (ACTIVE)' : ''}
+                  Emergency Pause{killSwitch?.globalEnabled ? ' (ACTIVE)' : ''}
                 </span>
               </button>
             </>

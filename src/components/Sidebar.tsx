@@ -13,6 +13,7 @@ import {
   Plug,
   Plus,
   Search,
+  Server,
   ShieldAlert,
   Sparkles,
   Trash2,
@@ -66,15 +67,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }> = [
     { id: 'chat', label: 'Chat', icon: MessageSquare },
     { id: 'workflows', label: 'Automation', icon: Workflow },
-    { id: 'datasources', label: 'Data Connectors', icon: Database },
-    { id: 'models', label: isAdmin ? 'Models & Mapping' : 'Authorized Models', icon: Layers },
-    { id: 'knowledge', label: 'Knowledge Base', icon: BookOpen },
-    { id: 'tools', label: 'Tools (Python)', icon: Wrench },
-    { id: 'extensions', label: 'Skills & Functions', icon: Sparkles },
-    { id: 'governance', label: isAdmin ? 'AI Governance' : 'My Token Usage', icon: ShieldAlert },
-    ...(isAdmin ? [{ id: 'observability' as const, label: 'Observability', icon: Activity }] : []),
-    ...(isAdmin ? [{ id: 'connections' as const, label: 'AI Backends', icon: Plug }] : []),
-    { id: 'tokens', label: isAdmin ? 'Tenants & Keys' : 'My Access', icon: KeyRound },
+    { id: 'datasources', label: 'Connected Data', icon: Database },
+    { id: 'models', label: isAdmin ? 'AI Models' : 'Available Models', icon: Layers },
+    { id: 'knowledge', label: 'Documents & Files', icon: BookOpen },
+    { id: 'tools', label: 'Custom Actions', icon: Wrench },
+    { id: 'extensions', label: 'Guides & Extensions', icon: Sparkles },
+    { id: 'governance', label: isAdmin ? 'Safety & Usage Limits' : 'My Usage', icon: ShieldAlert },
+    ...(isAdmin ? [{ id: 'observability' as const, label: 'Activity & Health', icon: Activity }] : []),
+    ...(isAdmin ? [{ id: 'connections' as const, label: 'AI Connections', icon: Plug }] : []),
+    { id: 'tokens', label: isAdmin ? 'Team & Access Keys' : 'My Access', icon: KeyRound },
+    ...(isAdmin ? [{ id: 'deployment' as const, label: 'Server Setup', icon: Server }] : []),
   ];
 
   const filteredChats = useMemo(() => {
@@ -312,7 +314,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 {user.name}
               </p>
               <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
-                {user.role === 'admin' ? 'Host Admin' : user.tenantName || 'Member'} · {user.email}
+                {user.role === 'admin' ? 'Admin' : user.tenantName || 'Member'} · {user.email}
               </p>
             </div>
             <button

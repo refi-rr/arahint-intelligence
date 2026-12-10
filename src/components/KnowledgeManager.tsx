@@ -288,22 +288,22 @@ export const KnowledgeManager: React.FC<KnowledgeManagerProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-zinc-800">
           <div>
             <h1 className="font-display text-xl font-bold text-slate-900 dark:text-zinc-100">
-              Knowledge Base & Document Management
+              Documents &amp; File Library
             </h1>
             <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-              {collections.length} {collections.length === 1 ? 'collection' : 'collections'} · Active storage:{' '}
+              {collections.length} {collections.length === 1 ? 'folder' : 'folders'} · Storage location:{' '}
               {storage?.backend === 's3'
-                ? `S3 (${storage.s3Bucket})`
-                : 'Host Local Filesystem'}
+                ? `Cloud Storage (${storage.s3Bucket})`
+                : 'Local Server Storage'}
             </p>
           </div>
 
           <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800">
             {(
               [
-                { id: 'documents', label: 'Documents' },
-                { id: 'search', label: 'RAG Search' },
-                { id: 'storage', label: 'S3 Storage' },
+                { id: 'documents', label: 'Files & Folders' },
+                { id: 'search', label: 'Search Documents' },
+                { id: 'storage', label: 'Cloud Storage' },
               ] as const
             ).map((tab) => (
               <button

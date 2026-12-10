@@ -54,9 +54,20 @@ async function startHostServer() {
   app.disable('x-powered-by');
   app.set('trust proxy', true);
 
-  app.use((_req, res, next) => {
+  const corsOrigin = (process.env.CORS_ORIGIN || '').trim();
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (corsOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Vary', 'Origin');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
     next();
   });
 
@@ -117,9 +128,10 @@ async function startHostServer() {
   });
 
   const isProd = process.env.NODE_ENV === 'production';
+  const apiOnly = process.env.API_ONLY === 'true';
   const httpServer = http.createServer(app);
 
-  if (!isProd) {
+  if (!apiOnly && !isProd) {
     const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
@@ -133,7 +145,7 @@ async function startHostServer() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (!apiOnly) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {

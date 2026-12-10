@@ -669,6 +669,7 @@ export type WorkspaceSection =
   | 'governance'
   | 'observability'
   | 'connections'
-  | 'tokens';
+  | 'tokens'
+  | 'deployment';
 
 

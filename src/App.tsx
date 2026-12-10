@@ -14,6 +14,7 @@ import { Sidebar } from './components/Sidebar';
 import { TokensManager } from './components/TokensManager';
 import { ToolsManager } from './components/ToolsManager';
 import { WorkflowsManager } from './components/WorkflowsManager';
+import { DeploymentManager } from './components/DeploymentManager';
 import { useTheme } from './hooks/useTheme';
 import { api, setAuthToken } from './services/api';
 import type {
@@ -245,16 +246,17 @@ export default function App() {
   const activeChat = chats.find((c) => c.id === activeChatId) || null;
   const sectionLabel: Record<WorkspaceSection, string> = {
     chat: 'Chat',
-    workflows: 'Automation Studio',
-    datasources: 'Data Connectors (Read-Only)',
-    models: isAdmin ? 'Models & Mapping' : 'Authorized Models',
-    knowledge: 'Knowledge Base',
-    tools: 'Tools (Python)',
-    extensions: 'Skills & Functions',
-    governance: isAdmin ? 'AI Governance' : 'My Token Usage',
-    observability: 'Observability & Audit Trail',
-    connections: 'AI Backends',
-    tokens: isAdmin ? 'Tenants & Keys' : 'My Access',
+    workflows: 'Automation',
+    datasources: 'Connected Data',
+    models: isAdmin ? 'AI Models' : 'Available Models',
+    knowledge: 'Documents & Files',
+    tools: 'Custom Actions',
+    extensions: 'Guides & Extensions',
+    governance: isAdmin ? 'Safety & Usage Limits' : 'My Usage',
+    observability: 'Activity & System Health',
+    connections: 'AI Connections',
+    tokens: isAdmin ? 'Team & Access Keys' : 'My Access',
+    deployment: 'Server Setup & Deployment',
   };
 
   return (
@@ -287,8 +289,8 @@ export default function App() {
             <span className="flex items-center gap-2 min-w-0">
               <AlertOctagon className="w-4 h-4 shrink-0" />
               <span className="truncate">
-                Global AI Kill Switch Active:{' '}
-                {killSwitch.reason || 'All AI completions are paused by Host Administrator.'}
+                Emergency Pause Active:{' '}
+                {killSwitch.reason || 'All AI replies are temporarily paused by the administrator.'}
               </span>
             </span>
             {isAdmin && (
@@ -458,6 +460,8 @@ export default function App() {
               profiles={modelProfiles}
             />
           )}
+
+          {activeSection === 'deployment' && isAdmin && <DeploymentManager />}
         </main>
       </div>
 

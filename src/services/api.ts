@@ -53,6 +53,13 @@ export function getAuthToken(): string | null {
   return sessionToken;
 }
 
+const API_BASE_URL = String(import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (!API_BASE_URL || /^https?:\/\//i.test(path)) return path;
+  return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (sessionToken) {
@@ -62,7 +69,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Content-Type', 'application/json');
   }
 
-  const resp = await fetch(path, {
+  const resp = await fetch(resolveApiUrl(path), {
     ...init,
     headers,
   });
@@ -379,9 +386,12 @@ export const api = {
   downloadDocument: async (docId: string, filename: string): Promise<void> => {
     const headers: Record<string, string> = {};
     if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
-    const resp = await fetch(`/api/knowledge/documents/${encodeURIComponent(docId)}/download`, {
-      headers,
-    });
+    const resp = await fetch(
+      resolveApiUrl(`/api/knowledge/documents/${encodeURIComponent(docId)}/download`),
+      {
+        headers,
+      }
+    );
     if (!resp.ok) throw new Error('Unable to download document');
     const contentType = resp.headers.get('content-type') || '';
     if (contentType.includes('application/json')) {
@@ -884,11 +894,14 @@ export const api = {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
 
-    const resp = await fetch(`/api/chats/${encodeURIComponent(chatId)}/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
+    const resp = await fetch(
+      resolveApiUrl(`/api/chats/${encodeURIComponent(chatId)}/completions`),
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      }
+    );
 
     if (!resp.ok || !resp.body) {
       const errText = await resp.text();
@@ -991,7 +1004,10 @@ export const api = {
     if (params.search?.trim()) qs.set('search', params.search.trim());
     const headers: Record<string, string> = {};
     if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
-    const resp = await fetch(`/api/observability/audit-logs/export?${qs.toString()}`, { headers });
+    const resp = await fetch(
+      resolveApiUrl(`/api/observability/audit-logs/export?${qs.toString()}`),
+      { headers }
+    );
     if (!resp.ok) throw new Error(`Export failed (${resp.status})`);
     return resp.text();
   },
@@ -1065,11 +1081,14 @@ export const api = {
   ) => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
-    const resp = await fetch(`/api/datasources/${encodeURIComponent(id)}/query`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
+    const resp = await fetch(
+      resolveApiUrl(`/api/datasources/${encodeURIComponent(id)}/query`),
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      }
+    );
     const data = await resp.json().catch(() => ({}));
     return { httpStatus: resp.status, ok: resp.ok, data };
   },

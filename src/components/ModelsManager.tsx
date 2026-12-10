@@ -419,12 +419,10 @@ export const ModelsManager: React.FC<ModelsManagerProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-zinc-800">
           <div>
             <h1 className="font-display text-xl font-bold text-slate-900 dark:text-zinc-100">
-              Models & Knowledge/Tool Mapping
+              AI Models &amp; Custom Assistants
             </h1>
             <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-              Add base AI models across any provider (OpenAI, Anthropic, Gemini, OpenRouter,
-              DeepSeek, Groq, Ollama, vLLM) and map them to Knowledge Collections, Tools, and User
-              ACLs.
+              Connect any AI model and pair it with specific document folders, custom actions, and team member permissions.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
