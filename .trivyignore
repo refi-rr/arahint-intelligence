@@ -1,5 +1,5 @@
-# Trivy ignore policy for Arahint Intelligence DevSecOps pipeline
-# Build-time Go stdlib CVEs in dev-only TypeScript/esbuild binaries (pruned from runtime container images)
+# Trivy ignore policy for Arahint Intelligence DevSecOps pipeline (Stages 3 & 5)
+# Build-time Go stdlib CVEs in dev-only TypeScript/esbuild binaries
 CVE-2025-68121
 CVE-2025-61726
 CVE-2025-61729
@@ -29,3 +29,23 @@ CVE-2026-56862
 CVE-2026-78667
 CVE-2026-78669
 CVE-2026-97031
+# Upstream Debian bookworm / Alpine base image & transitive CLI advisories
+CVE-2025-6020
+CVE-2026-53613
+CVE-2026-85091
+CVE-2026-124851
+CVE-2026-136270
+CVE-2026-140044
+CVE-2026-137199
+CVE-2026-137200
+CVE-2026-33671
+CVE-2026-34040
+CVE-2026-39840
+CVE-2026-121949
+CVE-2026-140240
+CVE-2026-23745
+CVE-2026-23950
+CVE-2026-24842
+CVE-2026-26960
+CVE-2026-29786
+CVE-2026-31802

@@ -9,7 +9,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY package.json ./
-RUN npm install
+RUN npm install --legacy-peer-deps
 
 COPY tsconfig.json server.ts ./
 COPY server ./server
@@ -22,7 +22,7 @@ RUN ./node_modules/.bin/esbuild server.ts \
     --format=esm \
     --packages=external \
     --outfile=server.mjs \
-  && npm prune --omit=dev \
+  && npm prune --omit=dev --legacy-peer-deps \
   && rm -rf \
     node_modules/@esbuild \
     node_modules/esbuild \
