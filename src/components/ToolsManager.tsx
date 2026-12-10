@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Code2, Pencil, Play, Plus, Trash2, Webhook, X } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { Code2, Pencil, Play, Plus, Trash2, Upload, Webhook, X } from 'lucide-react';
 import { api } from '../services/api';
 import type { PublicUser, ToolCallTrace, ToolDefinition } from '../types';
 
@@ -88,6 +88,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
   const [pyDescription, setPyDescription] = useState('');
   const [pyCode, setPyCode] = useState(DEFAULT_PYTHON_TEMPLATE);
   const [pyEntrypoint, setPyEntrypoint] = useState('');
+  const [pyValvesText, setPyValvesText] = useState('');
   const [pyMethods, setPyMethods] = useState<string[]>([]);
   const [pyInspectInfo, setPyInspectInfo] = useState<{
     entrypoint: string;
@@ -98,6 +99,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
   const [inspectingPy, setInspectingPy] = useState(false);
   const [pyModalError, setPyModalError] = useState<string | null>(null);
   const [savingPy, setSavingPy] = useState(false);
+  const pyFileInputRef = useRef<HTMLInputElement>(null);
 
   // Create Webhook Tool Modal
   const [showWebhookModal, setShowWebhookModal] = useState(false);
@@ -162,40 +164,22 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
     }
   };
 
-  const openCreatePython = () => {
-    setEditingPythonId(null);
-    setPyName('');
-    setPyDescription('');
-    setPyCode(DEFAULT_PYTHON_TEMPLATE);
-    setPyEntrypoint('');
-    setPyMethods([]);
-    setPyInspectInfo(null);
-    setPyModalError(null);
-    setShowPythonModal(true);
-  };
-
-  const openEditPython = (tool: ToolDefinition) => {
-    setEditingPythonId(tool.id);
-    setPyName(tool.name);
-    setPyDescription(tool.description);
-    setPyCode(tool.pythonCode || DEFAULT_PYTHON_TEMPLATE);
-    setPyEntrypoint(tool.pythonEntrypoint || '');
-    setPyMethods(tool.pythonEntrypoint ? [tool.pythonEntrypoint] : []);
-    setPyInspectInfo(null);
-    setPyModalError(null);
-    setShowPythonModal(true);
-  };
-
-  const handleInspectPython = async (overrideEntrypoint?: string) => {
+  const runInspectOnCode = async (code: string, overrideEntrypoint?: string, preserveValves = true) => {
     setPyModalError(null);
     setInspectingPy(true);
     try {
       const info = await api.inspectPythonTool({
-        pythonCode: pyCode,
-        pythonEntrypoint: (overrideEntrypoint ?? pyEntrypoint.trim()) || undefined,
+        pythonCode: code,
+        pythonEntrypoint: (overrideEntrypoint ?? '').trim() || undefined,
       });
       setPyMethods(info.availableEntrypoints);
       setPyEntrypoint(info.entrypoint);
+      if (info.hasValves && info.defaultValves && Object.keys(info.defaultValves).length > 0) {
+        setPyValvesText((prev) => {
+          if (preserveValves && prev.trim()) return prev;
+          return JSON.stringify(info.defaultValves, null, 2);
+        });
+      }
       setPyInspectInfo({
         entrypoint: info.entrypoint,
         description: info.description,
@@ -210,9 +194,99 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
     }
   };
 
+  const openCreatePython = () => {
+    setEditingPythonId(null);
+    setPyName('');
+    setPyDescription('');
+    setPyCode(DEFAULT_PYTHON_TEMPLATE);
+    setPyEntrypoint('');
+    setPyValvesText('');
+    setPyMethods([]);
+    setPyInspectInfo(null);
+    setPyModalError(null);
+    setShowPythonModal(true);
+  };
+
+  const openEditPython = (tool: ToolDefinition) => {
+    const code = tool.pythonCode || DEFAULT_PYTHON_TEMPLATE;
+    setEditingPythonId(tool.id);
+    setPyName(tool.name);
+    setPyDescription(tool.description);
+    setPyCode(code);
+    setPyEntrypoint(tool.pythonEntrypoint || '');
+    setPyValvesText(
+      tool.valves && Object.keys(tool.valves).length > 0
+        ? JSON.stringify(tool.valves, null, 2)
+        : ''
+    );
+    setPyMethods(tool.pythonEntrypoint ? [tool.pythonEntrypoint] : []);
+    setPyInspectInfo(null);
+    setPyModalError(null);
+    setShowPythonModal(true);
+    void runInspectOnCode(code, tool.pythonEntrypoint || undefined, true);
+  };
+
+  const handleInspectPython = async (overrideEntrypoint?: string) => {
+    await runInspectOnCode(pyCode, overrideEntrypoint ?? pyEntrypoint, true);
+  };
+
+  const handleImportPythonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPyModalError(null);
+
+    try {
+      const raw = await file.text();
+      let nextCode = raw;
+      if (file.name.toLowerCase().endsWith('.json')) {
+        const parsed = JSON.parse(raw) as unknown;
+        const entry = Array.isArray(parsed) ? parsed[0] : parsed;
+        if (!entry || typeof entry !== 'object' || typeof (entry as { content?: unknown }).content !== 'string') {
+          setPyModalError('OpenWebUI JSON export must contain a "content" Python source field.');
+          return;
+        }
+        const obj = entry as {
+          id?: string;
+          name?: string;
+          content: string;
+          meta?: { description?: string };
+        };
+        nextCode = obj.content;
+        const candidateId = (obj.id || '').trim();
+        if (/^[a-zA-Z][a-zA-Z0-9_]{1,48}$/.test(candidateId)) {
+          setPyName(candidateId);
+        }
+        if (obj.meta?.description && !pyDescription.trim()) {
+          setPyDescription(String(obj.meta.description).slice(0, 380));
+        }
+      }
+      setPyCode(nextCode);
+      await runInspectOnCode(nextCode, undefined, false);
+    } catch (err) {
+      setPyModalError(err instanceof Error ? err.message : 'Unable to read tool file.');
+    }
+  };
+
   const handleSavePythonTool = async (e: React.FormEvent) => {
     e.preventDefault();
     setPyModalError(null);
+
+    let parsedValves: Record<string, unknown> | undefined;
+    if (pyValvesText.trim()) {
+      try {
+        const v = JSON.parse(pyValvesText);
+        if (!v || typeof v !== 'object' || Array.isArray(v)) {
+          setPyModalError('Valves configuration must be a JSON object (e.g. {"API_KEY": "..."}).');
+          return;
+        }
+        parsedValves = v as Record<string, unknown>;
+      } catch {
+        setPyModalError('Invalid JSON inside Valves configuration.');
+        return;
+      }
+    }
+
     setSavingPy(true);
     try {
       let saved: ToolDefinition;
@@ -222,6 +296,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
           description: pyDescription.trim() || undefined,
           pythonCode: pyCode,
           pythonEntrypoint: pyEntrypoint.trim() || undefined,
+          valves: parsedValves,
         });
         saved = res.tool;
       } else {
@@ -230,6 +305,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
           description: pyDescription.trim() || undefined,
           pythonCode: pyCode,
           pythonEntrypoint: pyEntrypoint.trim() || undefined,
+          valves: parsedValves,
         });
         saved = res.tool;
       }
@@ -574,21 +650,38 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
               )}
 
               <div>
-                <div className="flex items-center justify-between mb-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                   <label
                     htmlFor="py-tool-code"
                     className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
                   >
                     Python Source Code
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => void handleInspectPython()}
-                    disabled={inspectingPy || !pyCode.trim()}
-                    className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50 cursor-pointer"
-                  >
-                    {inspectingPy ? 'Inspecting...' : 'Inspect Script & Parameters'}
-                  </button>
+                  <div className="flex items-center gap-3">
+                    <input
+                      ref={pyFileInputRef}
+                      type="file"
+                      accept=".py,.json"
+                      onChange={(e) => void handleImportPythonFile(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => pyFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                    >
+                      <Upload className="w-3 h-3" />
+                      <span>Upload .py / .json</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleInspectPython()}
+                      disabled={inspectingPy || !pyCode.trim()}
+                      className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50 cursor-pointer"
+                    >
+                      {inspectingPy ? 'Validating...' : 'Validate & Inspect'}
+                    </button>
+                  </div>
                 </div>
                 <textarea
                   id="py-tool-code"
@@ -601,12 +694,32 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                 />
               </div>
 
+              {(pyInspectInfo?.hasValves || pyValvesText.trim().length > 0) && (
+                <div>
+                  <label
+                    htmlFor="py-tool-valves"
+                    className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                  >
+                    Valves Configuration (JSON — overrides default class Valves values)
+                  </label>
+                  <textarea
+                    id="py-tool-valves"
+                    rows={4}
+                    value={pyValvesText}
+                    onChange={(e) => setPyValvesText(e.target.value)}
+                    placeholder='{"API_KEY": "", "DEFAULT_TIMEOUT": 10}'
+                    spellCheck={false}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 p-3 text-xs font-mono text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                  />
+                </div>
+              )}
+
               {pyInspectInfo && (
                 <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3.5 py-2 text-[11px] text-emerald-800 dark:text-emerald-300 space-y-0.5">
                   <p className="font-medium">
                     Verified OpenWebUI script · Entrypoint:{' '}
                     <code className="font-mono">{pyInspectInfo.entrypoint}()</code>
-                    {pyInspectInfo.hasValves ? ' · Valves detected' : ''}
+                    {pyInspectInfo.hasValves ? ' · Valves ready' : ''}
                   </p>
                   <p className="text-emerald-700 dark:text-emerald-400">
                     Parameters:{' '}

@@ -209,18 +209,6 @@ export default function App() {
       title: 'New Chat',
       providerId: firstAllowed?.providerId,
       modelId: firstAllowed?.id,
-      collectionIds: firstAllowed?.isProfile
-        ? firstAllowed.knowledgeIds
-        : collections[0]
-          ? [collections[0].id]
-          : [],
-      toolIds: firstAllowed?.isProfile
-        ? firstAllowed.toolIds
-        : tools
-            .filter((t) => t.enabled)
-            .slice(0, 3)
-            .map((t) => t.id),
-      skillIds: firstAllowed?.isProfile ? firstAllowed.skillIds || [] : [],
       modelParams: firstAllowed?.isProfile ? firstAllowed.modelParams || {} : {},
     });
     setChats((prev) => [chat, ...prev]);
@@ -390,9 +378,6 @@ export default function App() {
               chat={activeChat}
               messages={messages}
               accessibleModels={accessibleModels}
-              collections={collections}
-              tools={tools}
-              skills={skills}
               actionFunctions={functions.filter((f) => f.enabled && f.type === 'action' && f.isGlobal)}
               onChatUpdated={(updated) =>
                 setChats((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))

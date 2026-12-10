@@ -13,7 +13,6 @@ import {
   Play,
   Send,
   SlidersHorizontal,
-  Sparkles,
   Wrench,
   X,
 } from 'lucide-react';
@@ -23,22 +22,16 @@ import type {
   ChatConversation,
   ChatMessage,
   FunctionRecord,
-  KnowledgeCollection,
   ModelParameters,
   RagCitation,
   ReasoningEffort,
-  SkillRecord,
   ToolCallTrace,
-  ToolDefinition,
 } from '../types';
 
 interface ChatWorkspaceProps {
   chat: ChatConversation | null;
   messages: ChatMessage[];
   accessibleModels: AccessibleModelEntry[];
-  collections: KnowledgeCollection[];
-  tools: ToolDefinition[];
-  skills: SkillRecord[];
   actionFunctions: FunctionRecord[];
   onChatUpdated: (chat: ChatConversation) => void;
   onMessagesChange: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
@@ -67,9 +60,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   chat,
   messages,
   accessibleModels,
-  collections,
-  tools,
-  skills,
   actionFunctions,
   onChatUpdated,
   onMessagesChange,
@@ -84,10 +74,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Pickers & Modals
-  const [showRagPicker, setShowRagPicker] = useState(false);
-  const [showToolsPicker, setShowToolsPicker] = useState(false);
-  const [showSkillsPicker, setShowSkillsPicker] = useState(false);
+  // Modals
   const [showParamsModal, setShowParamsModal] = useState(false);
 
   // Parameters + System Prompt Draft
@@ -144,12 +131,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     return accessibleModels[0] || null;
   }, [chat, accessibleModels]);
 
-  const activeCollectionIds = chat?.collectionIds || selectedModelEntry?.knowledgeIds || [];
-  const activeToolIds = chat?.toolIds || selectedModelEntry?.toolIds || [];
-  const activeSkillIds = chat?.skillIds || selectedModelEntry?.skillIds || [];
+  const activeCollectionIds = selectedModelEntry?.isProfile
+    ? selectedModelEntry.knowledgeIds
+    : [];
+  const activeToolIds = selectedModelEntry?.isProfile ? selectedModelEntry.toolIds : [];
+  const activeSkillIds = selectedModelEntry?.isProfile
+    ? selectedModelEntry.skillIds || []
+    : [];
   const activeModelParams = chat?.modelParams || selectedModelEntry?.modelParams || {};
-  const enabledTools = useMemo(() => tools.filter((t) => t.enabled), [tools]);
-  const enabledSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
 
   const activeParamCount = useMemo(() => {
     let count = 0;
@@ -197,52 +186,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     const entry = accessibleModels.find((m) => modelOptionValue(m) === compositeVal);
     if (!entry) return;
     const target = chat || (await onCreateChatFirst());
-    const patch: Partial<{
-      providerId: string;
-      modelId: string;
-      collectionIds: string[];
-      toolIds: string[];
-      skillIds: string[];
-      modelParams: ModelParameters;
-    }> = {
+    const { chat: updated } = await api.updateChat(target.id, {
       providerId: entry.providerId,
       modelId: entry.id,
-    };
-    if (entry.isProfile) {
-      patch.collectionIds = entry.knowledgeIds;
-      patch.toolIds = entry.toolIds;
-      if (entry.skillIds) patch.skillIds = entry.skillIds;
-      if (entry.modelParams) patch.modelParams = entry.modelParams;
-    }
-    const { chat: updated } = await api.updateChat(target.id, patch);
-    onChatUpdated(updated);
-  };
-
-  const toggleCollection = async (colId: string) => {
-    const target = chat || (await onCreateChatFirst());
-    const next = target.collectionIds.includes(colId)
-      ? target.collectionIds.filter((id) => id !== colId)
-      : [...target.collectionIds, colId];
-    const { chat: updated } = await api.updateChat(target.id, { collectionIds: next });
-    onChatUpdated(updated);
-  };
-
-  const toggleTool = async (toolId: string) => {
-    const target = chat || (await onCreateChatFirst());
-    const next = target.toolIds.includes(toolId)
-      ? target.toolIds.filter((id) => id !== toolId)
-      : [...target.toolIds, toolId];
-    const { chat: updated } = await api.updateChat(target.id, { toolIds: next });
-    onChatUpdated(updated);
-  };
-
-  const toggleSkill = async (skillId: string) => {
-    const target = chat || (await onCreateChatFirst());
-    const current = target.skillIds || [];
-    const next = current.includes(skillId)
-      ? current.filter((id) => id !== skillId)
-      : [...current, skillId];
-    const { chat: updated } = await api.updateChat(target.id, { skillIds: next });
+      modelParams: entry.isProfile && entry.modelParams ? entry.modelParams : {},
+    });
     onChatUpdated(updated);
   };
 
@@ -398,9 +346,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           message: text,
           modelId: activeModel,
           providerId: activeProvider,
-          collectionIds: targetChat.collectionIds,
-          toolIds: targetChat.toolIds,
-          skillIds: targetChat.skillIds || [],
           modelParams: targetChat.modelParams || {},
           systemPrompt: targetChat.systemPrompt,
         },
@@ -622,222 +567,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             )}
           </select>
 
-          {/* Skills Selector */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                setShowSkillsPicker((v) => !v);
-                setShowRagPicker(false);
-                setShowToolsPicker(false);
-              }}
-              aria-expanded={showSkillsPicker}
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeSkillIds.length > 0
-                  ? 'border-blue-300 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
-                  : 'border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-900'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>Guides</span>
-              {activeSkillIds.length > 0 && (
-                <span className="font-mono tabular-nums">({activeSkillIds.length})</span>
-              )}
-            </button>
-
-            {showSkillsPicker && (
-              <div className="absolute left-0 mt-1.5 w-72 z-30 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3 shadow-lg">
-                <div className="flex items-center justify-between mb-2">
-                  <p className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
-                    Attach Workspace Skills
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setShowSkillsPicker(false)}
-                    aria-label="Close skills picker"
-                    className="p-1 rounded text-slate-400 hover:text-slate-700 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                {enabledSkills.length === 0 ? (
-                  <p className="text-xs text-slate-500 py-2">No enabled skills available.</p>
-                ) : (
-                  <div className="space-y-1 max-h-56 overflow-y-auto">
-                    {enabledSkills.map((sk) => {
-                      const checked = activeSkillIds.includes(sk.id);
-                      return (
-                        <label
-                          key={sk.id}
-                          className="flex items-start gap-2.5 rounded-lg px-2 py-1.5 hover:bg-slate-50 dark:hover:bg-zinc-800/70 cursor-pointer"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => void toggleSkill(sk.id)}
-                            className="mt-0.5 rounded border-slate-300 text-blue-600"
-                          />
-                          <div className="min-w-0">
-                            <p className="text-xs font-medium text-slate-900 dark:text-zinc-100 truncate">
-                              {sk.name}
-                            </p>
-                            <p className="text-[11px] text-slate-500 dark:text-zinc-400 line-clamp-2">
-                              {sk.description}
-                            </p>
-                          </div>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+          {selectedModelEntry?.isProfile &&
+            (activeCollectionIds.length > 0 || activeToolIds.length > 0 || activeSkillIds.length > 0) && (
+              <span className="hidden md:inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-zinc-400 pl-1 truncate">
+                Model preset: {activeCollectionIds.length} docs · {activeToolIds.length} tools
+                {activeSkillIds.length > 0 ? ` · ${activeSkillIds.length} guides` : ''}
+              </span>
             )}
-          </div>
-
-          {/* RAG Knowledge Selector */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                setShowRagPicker((v) => !v);
-                setShowToolsPicker(false);
-                setShowSkillsPicker(false);
-              }}
-              aria-expanded={showRagPicker}
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeCollectionIds.length > 0
-                  ? 'border-blue-300 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
-                  : 'border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-900'
-              }`}
-            >
-              <BookOpen className="w-3.5 h-3.5 shrink-0" />
-              <span>Documents</span>
-              {activeCollectionIds.length > 0 && (
-                <span className="font-mono tabular-nums">({activeCollectionIds.length})</span>
-              )}
-            </button>
-
-            {showRagPicker && (
-              <div className="absolute left-0 mt-1.5 w-72 z-30 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3 shadow-lg">
-                <div className="flex items-center justify-between mb-2">
-                  <p className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
-                    Attach Document Folders
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setShowRagPicker(false)}
-                    aria-label="Close knowledge picker"
-                    className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                {collections.length === 0 ? (
-                  <p className="text-xs text-slate-500 dark:text-zinc-400 py-2">
-                    No collections yet. Create one in Knowledge Base.
-                  </p>
-                ) : (
-                  <div className="space-y-1 max-h-56 overflow-y-auto">
-                    {collections.map((col) => {
-                      const checked = activeCollectionIds.includes(col.id);
-                      return (
-                        <label
-                          key={col.id}
-                          className="flex items-start gap-2.5 rounded-lg px-2 py-1.5 hover:bg-slate-50 dark:hover:bg-zinc-800/70 cursor-pointer"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => void toggleCollection(col.id)}
-                            className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-                          />
-                          <div className="min-w-0">
-                            <p className="text-xs font-medium text-slate-900 dark:text-zinc-100 truncate">
-                              {col.name}
-                            </p>
-                            <p className="text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums">
-                              {col.documentCount} docs · {col.chunkCount} chunks
-                            </p>
-                          </div>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Active Tools Selector */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                setShowToolsPicker((v) => !v);
-                setShowRagPicker(false);
-                setShowSkillsPicker(false);
-              }}
-              aria-expanded={showToolsPicker}
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeToolIds.length > 0
-                  ? 'border-blue-300 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
-                  : 'border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-900'
-              }`}
-            >
-              <Wrench className="w-3.5 h-3.5 shrink-0" />
-              <span>Actions</span>
-              {activeToolIds.length > 0 && (
-                <span className="font-mono tabular-nums">({activeToolIds.length})</span>
-              )}
-            </button>
-
-            {showToolsPicker && (
-              <div className="absolute left-0 mt-1.5 w-72 z-30 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3 shadow-lg">
-                <div className="flex items-center justify-between mb-2">
-                  <p className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
-                    Enable Tool Calling
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setShowToolsPicker(false)}
-                    aria-label="Close tools picker"
-                    className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <div className="space-y-1 max-h-56 overflow-y-auto">
-                  {enabledTools.map((tool) => {
-                    const checked = activeToolIds.includes(tool.id);
-                    return (
-                      <label
-                        key={tool.id}
-                        className="flex items-start gap-2.5 rounded-lg px-2 py-1.5 hover:bg-slate-50 dark:hover:bg-zinc-800/70 cursor-pointer"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => void toggleTool(tool.id)}
-                          className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-                        />
-                        <div className="min-w-0">
-                          <p className="text-xs font-mono font-medium text-slate-900 dark:text-zinc-100 truncate">
-                            {tool.name}
-                            {tool.kind === 'python' && (
-                              <span className="text-blue-600 dark:text-blue-400 ml-1">[py]</span>
-                            )}
-                          </p>
-                          <p className="text-[11px] text-slate-500 dark:text-zinc-400 line-clamp-2">
-                            {tool.description}
-                          </p>
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -895,9 +631,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </h1>
                 <p className="text-xs sm:text-sm text-slate-500 dark:text-zinc-400">
                   Think deeper. Automate everything. · {selectedModelEntry?.name || 'Model'}
-                  {selectedModelEntry?.isProfile ? ` (${selectedModelEntry.baseModelId})` : ''} ·{' '}
-                  {activeSkillIds.length} guides · {activeCollectionIds.length} document folders ·{' '}
-                  {activeToolIds.length} actions
+                  {selectedModelEntry?.isProfile
+                    ? ` (${selectedModelEntry.baseModelId}) · ${activeCollectionIds.length} docs · ${activeToolIds.length} tools`
+                    : ''}
                 </p>
               </div>
 

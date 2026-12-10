@@ -38,6 +38,7 @@ import {
   buildAccessibleModelsCatalog,
   canUserAccessModel,
   mergeMappedProfileConfig,
+  resolveLockedChatConfig,
 } from '../lib/modelAcl.ts';
 import { executePythonFunctionIsolated } from '../lib/pythonFunctionEngine.ts';
 import {
@@ -199,6 +200,10 @@ chatsRouter.post('/', requireAuth('chat:write'), (req, res) => {
 
   const matchedEntry = accessible.find((m) => m.id === requestedModelId) || firstAllowed;
   const providerId = parsed.data.providerId || matchedEntry?.providerId || '';
+  const selectedProfile =
+    requestedModelId && !requestedModelId.startsWith('pipe:')
+      ? getModelProfileById(requestedModelId)
+      : null;
 
   const chat = createChatRecord({
     userId: req.auth!.user.id,
@@ -206,10 +211,10 @@ chatsRouter.post('/', requireAuth('chat:write'), (req, res) => {
     providerId,
     modelId: requestedModelId,
     systemPrompt: parsed.data.systemPrompt ?? '',
-    collectionIds: parsed.data.collectionIds ?? matchedEntry?.knowledgeIds ?? [],
-    toolIds: parsed.data.toolIds ?? matchedEntry?.toolIds ?? [],
-    skillIds: parsed.data.skillIds ?? matchedEntry?.skillIds ?? [],
-    modelParams: parsed.data.modelParams ?? matchedEntry?.modelParams ?? {},
+    collectionIds: selectedProfile ? [...selectedProfile.knowledgeIds] : [],
+    toolIds: selectedProfile ? [...selectedProfile.toolIds] : [],
+    skillIds: selectedProfile ? [...(selectedProfile.skillIds || [])] : [],
+    modelParams: parsed.data.modelParams ?? selectedProfile?.modelParams ?? matchedEntry?.modelParams ?? {},
   });
 
   res.status(201).json({ chat });
@@ -232,28 +237,45 @@ chatsRouter.patch('/:id', requireAuth('chat:write'), (req, res) => {
     return;
   }
 
-  if (parsed.data.modelId) {
-    if (parsed.data.modelId.startsWith('pipe:')) {
-      if (!canUserAccessPipe(req.auth!.user, parsed.data.modelId.slice('pipe:'.length))) {
-        res.status(403).json({ error: `You do not have access to "${parsed.data.modelId}".` });
+  const existing = getChatById(String(req.params.id), req.auth!.user.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Chat not found.' });
+    return;
+  }
+
+  const targetModelId = parsed.data.modelId || existing.modelId;
+  let targetProfile = null;
+  if (targetModelId) {
+    if (targetModelId.startsWith('pipe:')) {
+      if (!canUserAccessPipe(req.auth!.user, targetModelId.slice('pipe:'.length))) {
+        res.status(403).json({ error: `You do not have access to "${targetModelId}".` });
         return;
       }
     } else {
-      const profile = getModelProfileById(parsed.data.modelId);
-      if (!canUserAccessModel({ user: req.auth!.user, modelId: parsed.data.modelId, profile })) {
+      targetProfile = getModelProfileById(targetModelId);
+      if (
+        parsed.data.modelId &&
+        !canUserAccessModel({ user: req.auth!.user, modelId: targetModelId, profile: targetProfile })
+      ) {
         res.status(403).json({
-          error: `You do not have access to model "${parsed.data.modelId}".`,
+          error: `You do not have access to model "${targetModelId}".`,
         });
         return;
       }
     }
   }
 
-  const chat = updateChatRecord(String(req.params.id), req.auth!.user.id, parsed.data);
-  if (!chat) {
-    res.status(404).json({ error: 'Chat not found.' });
-    return;
-  }
+  const chat = updateChatRecord(existing.id, req.auth!.user.id, {
+    title: parsed.data.title,
+    modelId: parsed.data.modelId,
+    providerId: parsed.data.providerId,
+    systemPrompt: parsed.data.systemPrompt,
+    modelParams: parsed.data.modelParams,
+    pinned: parsed.data.pinned,
+    collectionIds: targetProfile ? [...targetProfile.knowledgeIds] : [],
+    toolIds: targetProfile ? [...targetProfile.toolIds] : [],
+    skillIds: targetProfile ? [...(targetProfile.skillIds || [])] : [],
+  });
   res.json({ chat });
 });
 
@@ -408,18 +430,12 @@ chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res)
   }
 
   const sanitizedUserPrompt = inputGuard.sanitizedText;
-  const chatCollectionIds = parsed.data.collectionIds ?? chat.collectionIds;
-  const chatToolIds = parsed.data.toolIds ?? chat.toolIds;
-  const chatSkillIds = parsed.data.skillIds ?? chat.skillIds ?? [];
   const chatModelParams = parsed.data.modelParams ?? chat.modelParams ?? {};
   const chatSystemPrompt = parsed.data.systemPrompt ?? chat.systemPrompt;
 
-  const merged = mergeMappedProfileConfig({
+  const merged = resolveLockedChatConfig({
     profile,
-    chatCollectionIds,
-    chatToolIds,
     chatSystemPrompt,
-    chatSkillIds,
     chatModelParams,
   });
 
@@ -437,9 +453,9 @@ chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res)
     title: autoTitle,
     modelId: requestedModelId,
     providerId: effectiveProviderId,
-    collectionIds: chatCollectionIds,
-    toolIds: chatToolIds,
-    skillIds: chatSkillIds,
+    collectionIds: merged.collectionIds,
+    toolIds: merged.toolIds,
+    skillIds: merged.skillIds,
     modelParams: chatModelParams,
     systemPrompt: chatSystemPrompt,
   });
@@ -910,14 +926,21 @@ export async function handleOpenWebUICompletion(req: Request, res: Response): Pr
     customParams: parsed.data.custom_params,
   };
 
-  const merged = mergeMappedProfileConfig({
-    profile,
-    chatCollectionIds: parsed.data.collection_ids || [],
-    chatToolIds: parsed.data.tool_ids || [],
-    chatSystemPrompt: systemParts.join('\n\n'),
-    chatSkillIds: parsed.data.skill_ids || [],
-    chatModelParams: reqModelParams,
-  });
+  const merged =
+    user.role === 'admin'
+      ? mergeMappedProfileConfig({
+          profile,
+          chatCollectionIds: parsed.data.collection_ids || [],
+          chatToolIds: parsed.data.tool_ids || [],
+          chatSystemPrompt: systemParts.join('\n\n'),
+          chatSkillIds: parsed.data.skill_ids || [],
+          chatModelParams: reqModelParams,
+        })
+      : resolveLockedChatConfig({
+          profile,
+          chatSystemPrompt: systemParts.join('\n\n'),
+          chatModelParams: reqModelParams,
+        });
 
   const lastUserSanitized =
     [...sanitizedHistory].reverse().find((m) => m.role === 'user')?.content || lastUserRaw;
@@ -961,7 +984,7 @@ export async function handleOpenWebUICompletion(req: Request, res: Response): Pr
   const tools =
     merged.toolIds.length > 0
       ? allTools.filter((t) => merged.toolIds.includes(t.id))
-      : parsed.data.enable_tools
+      : user.role === 'admin' && parsed.data.enable_tools
         ? allTools
         : [];
 

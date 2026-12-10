@@ -8,9 +8,17 @@ export interface ParsedPythonTool {
   description: string;
   parameters: ToolParametersSchema;
   hasValves: boolean;
+  defaultValves?: Record<string, unknown>;
 }
 
-export const MAX_PYTHON_SOURCE_LENGTH = 100_000;
+export const MAX_PYTHON_SOURCE_LENGTH = 200_000;
+
+export function normalizePythonSource(source: string): string {
+  return String(source || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+}
 
 const BLOCKED_PYTHON_RULES: Array<{ pattern: RegExp; reason: string }> = [
   {
@@ -19,7 +27,7 @@ const BLOCKED_PYTHON_RULES: Array<{ pattern: RegExp; reason: string }> = [
     reason: 'Restricted low-level system module import is not permitted in Python tools.',
   },
   {
-    pattern: /\b(__import__|eval|exec|compile|open|breakpoint|globals|locals|delattr)\s*\(/,
+    pattern: /(?<!\bdef\s+)(?<![.\w])(__import__|eval|exec|compile|open|breakpoint|globals|locals|delattr)\s*\(/,
     reason: 'Restricted builtin call (eval/exec/open/compile) is not permitted in Python tools.',
   },
   {
@@ -33,32 +41,33 @@ const BLOCKED_PYTHON_RULES: Array<{ pattern: RegExp; reason: string }> = [
  * do not false-positive on docstrings, help text, or SQL/prompt strings.
  */
 export function stripPythonCommentsAndStrings(source: string): string {
+  const normalized = normalizePythonSource(source);
   let out = '';
   let i = 0;
-  const n = source.length;
+  const n = normalized.length;
 
   while (i < n) {
-    const ch = source[i];
+    const ch = normalized[i];
     // Line comment
     if (ch === '#') {
-      while (i < n && source[i] !== '\n') i++;
+      while (i < n && normalized[i] !== '\n') i++;
       continue;
     }
     // Triple or single quoted strings (ignoring optional f/r/b/u prefix)
     if (ch === '"' || ch === "'") {
-      const triple = source.slice(i, i + 3);
+      const triple = normalized.slice(i, i + 3);
       if (triple === '"""' || triple === "'''") {
         i += 3;
         while (i < n) {
-          if (source[i] === '\\') {
+          if (normalized[i] === '\\') {
             i += 2;
             continue;
           }
-          if (source.slice(i, i + 3) === triple) {
+          if (normalized.slice(i, i + 3) === triple) {
             i += 3;
             break;
           }
-          if (source[i] === '\n') out += '\n';
+          if (normalized[i] === '\n') out += '\n';
           i++;
         }
         out += ' ';
@@ -67,12 +76,12 @@ export function stripPythonCommentsAndStrings(source: string): string {
       const quote = ch;
       i++;
       while (i < n) {
-        if (source[i] === '\\') {
+        if (normalized[i] === '\\') {
           i += 2;
           continue;
         }
-        if (source[i] === quote || source[i] === '\n') {
-          if (source[i] === '\n') out += '\n';
+        if (normalized[i] === quote || normalized[i] === '\n') {
+          if (normalized[i] === '\n') out += '\n';
           i++;
           break;
         }
@@ -89,15 +98,16 @@ export function stripPythonCommentsAndStrings(source: string): string {
 }
 
 export function validatePythonToolSource(source: string): void {
-  const trimmed = source.trim();
+  const normalized = normalizePythonSource(source);
+  const trimmed = normalized.trim();
   if (!trimmed) {
     throw new Error('Python tool code cannot be empty.');
   }
   if (trimmed.length > MAX_PYTHON_SOURCE_LENGTH) {
-    throw new Error('Python tool source exceeds 100KB limit.');
+    throw new Error('Python tool source exceeds 200KB limit.');
   }
 
-  const codeOnly = stripPythonCommentsAndStrings(source);
+  const codeOnly = stripPythonCommentsAndStrings(normalized);
   if (!/\bclass\s+Tools\b/.test(codeOnly)) {
     throw new Error('OpenWebUI Python tools must define a `class Tools:` class.');
   }
@@ -110,7 +120,6 @@ export function validatePythonToolSource(source: string): void {
 
 function mapPyTypeToJsonSchema(pyType: string | undefined): ToolParameterProperty['type'] {
   const raw = (pyType || '').trim();
-  // Handle Optional[T] or Union[T, None]
   const unwrapped = raw
     .replace(/^Optional\s*\[([\s\S]+)\]$/i, '$1')
     .replace(/\|\s*None/gi, '')
@@ -250,7 +259,8 @@ interface ExtractedMethod {
  * and supporting `async def`, multiline parameters, decorators, and arbitrary indentation.
  */
 function extractToolsClassMethods(source: string): ExtractedMethod[] {
-  const lines = source.split('\n');
+  const normalized = normalizePythonSource(source);
+  const lines = normalized.split('\n');
   let toolsClassLineIdx = -1;
   let toolsClassIndent = 0;
 
@@ -265,7 +275,6 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
 
   if (toolsClassLineIdx === -1) return [];
 
-  // Calculate byte offsets per line
   const lineStarts: number[] = [];
   let pos = 0;
   for (const l of lines) {
@@ -283,12 +292,10 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
 
     const indent = (line.match(/^([ \t]*)/)?.[1] || '').replace(/\t/g, '    ').length;
     if (indent <= toolsClassIndent) {
-      // Left class Tools block
       break;
     }
 
     if (methodIndent === null) {
-      // Skip class-level docstrings or attributes until first method/inner class
       if (/^(?:async\s+)?def\s+/.test(trimmed) || /^class\s+/.test(trimmed) || trimmed.startsWith('@')) {
         methodIndent = indent;
       } else {
@@ -297,7 +304,6 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
     }
 
     if (indent !== methodIndent) {
-      // Inside inner class (like class Valves:) or inside method body
       continue;
     }
 
@@ -307,14 +313,13 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
     const methodName = defMatch[1];
     const openParenOffset = lineStarts[i] + line.indexOf('(');
 
-    // Scan forward with balanced parens & string awareness to find closing `)` and trailing `:`
     let depth = 0;
     let quote: string | null = null;
     let closeParenOffset = -1;
     let p = openParenOffset;
 
-    while (p < source.length) {
-      const ch = source[p];
+    while (p < normalized.length) {
+      const ch = normalized[p];
       if (quote) {
         if (ch === '\\') {
           p += 2;
@@ -325,7 +330,7 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
         continue;
       }
       if (ch === '#') {
-        while (p < source.length && source[p] !== '\n') p++;
+        while (p < normalized.length && normalized[p] !== '\n') p++;
         continue;
       }
       if (ch === '"' || ch === "'") {
@@ -346,12 +351,11 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
 
     if (closeParenOffset === -1) continue;
 
-    // Find the `:` ending the def header (after optional `-> ReturnType`)
     let headerEnd = closeParenOffset + 1;
     let bDepth = 0;
     let q: string | null = null;
-    while (headerEnd < source.length) {
-      const ch = source[headerEnd];
+    while (headerEnd < normalized.length) {
+      const ch = normalized[headerEnd];
       if (q) {
         if (ch === '\\') {
           headerEnd += 2;
@@ -375,7 +379,6 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
       headerEnd++;
     }
 
-    // Advance line index past signature lines
     while (i + 1 < lines.length && lineStarts[i + 1] < headerEnd) {
       i++;
     }
@@ -384,7 +387,7 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
 
     methods.push({
       name: methodName,
-      rawParams: source.slice(openParenOffset + 1, closeParenOffset),
+      rawParams: normalized.slice(openParenOffset + 1, closeParenOffset),
       bodyStart: headerEnd,
     });
   }
@@ -394,7 +397,6 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
 
 function parseDocstringParamDescriptions(docstring: string): Record<string, string> {
   const descMap: Record<string, string> = {};
-  // Support Sphinx `:param foo: desc` and Google style `foo (str): desc`
   const sphinxRegex = /^\s*:param\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(.+)$/gm;
   let m: RegExpExecArray | null;
   while ((m = sphinxRegex.exec(docstring)) !== null) {
@@ -417,9 +419,10 @@ export function parseOpenWebUIPythonTool(
   source: string,
   preferredEntrypoint?: string
 ): ParsedPythonTool {
-  validatePythonToolSource(source);
+  const normalized = normalizePythonSource(source);
+  validatePythonToolSource(normalized);
 
-  const methods = extractToolsClassMethods(source);
+  const methods = extractToolsClassMethods(normalized);
   if (methods.length === 0) {
     throw new Error(
       'No public method found inside `class Tools:`. Define at least one `def my_tool(self, ...):` or `async def my_tool(self, ...):` method.'
@@ -429,12 +432,11 @@ export function parseOpenWebUIPythonTool(
   const chosen =
     (preferredEntrypoint && methods.find((m) => m.name === preferredEntrypoint)) || methods[0];
 
-  const afterDef = source.slice(chosen.bodyStart, chosen.bodyStart + 1500);
+  const afterDef = normalized.slice(chosen.bodyStart, chosen.bodyStart + 1500);
   const docMatch = afterDef.match(/^\s*(?:"""([\s\S]*?)"""|'''([\s\S]*?)''')/);
   const rawDocstring = docMatch?.[1] || docMatch?.[2] || '';
   const docParamMap = rawDocstring ? parseDocstringParamDescriptions(rawDocstring) : {};
 
-  // Clean summary line for LLM tool description (stop before `:param` or `Args:`)
   const summaryDoc = rawDocstring
     .split(/\n\s*(?::param\b|:return\b|Args:|Returns:|Raises:)/)[0]
     .replace(/\s+/g, ' ')
@@ -475,7 +477,169 @@ export function parseOpenWebUIPythonTool(
       properties,
       required,
     },
-    hasValves: /\bclass\s+(?:User)?Valves\b/.test(source),
+    hasValves: /\bclass\s+(?:User)?Valves\b/.test(normalized),
+  };
+}
+
+const PYTHON_PREFLIGHT_VALIDATOR = `
+${PYTHON_OPENWEBUI_SHIM}
+import ast
+
+def _collect_required_imports(tree):
+    missing = []
+    def visit(node, in_try_import):
+        if isinstance(node, ast.Try):
+            # Imports inside try/except (often fallback imports) shouldn't hard-fail static preflight
+            handles_import_err = any(
+                h.type is None
+                or (isinstance(h.type, ast.Name) and h.type.id in ("ImportError", "ModuleNotFoundError", "Exception"))
+                or (isinstance(h.type, ast.Tuple) and any(isinstance(e, ast.Name) and e.id in ("ImportError", "ModuleNotFoundError", "Exception") for e in h.type.elts))
+                for h in node.handlers
+            )
+            for child in node.body:
+                visit(child, in_try_import or handles_import_err)
+            for h in node.handlers:
+                for child in h.body:
+                    visit(child, in_try_import)
+            for child in node.orelse + node.finalbody:
+                visit(child, in_try_import)
+            return
+        if isinstance(node, ast.Import) and not in_try_import:
+            for alias in node.names:
+                mod = alias.name
+                root = mod.split(".")[0]
+                if mod not in _SAFE_MODULES and root not in _SAFE_MODULES:
+                    missing.append((mod, node.lineno))
+        elif isinstance(node, ast.ImportFrom) and not in_try_import and node.module:
+            mod = node.module
+            root = mod.split(".")[0]
+            if mod not in _SAFE_MODULES and root not in _SAFE_MODULES:
+                missing.append((mod, node.lineno))
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_try_import)
+    visit(tree, False)
+    return missing
+
+def main():
+    payload = json.loads(sys.stdin.read() or "{}")
+    source = payload["source"]
+    try:
+        compile(source, "<opendeck_python_tool>", "exec")
+        tree = ast.parse(source)
+    except SyntaxError as se:
+        line_hint = (se.text or "").strip()
+        msg = f"Python SyntaxError at line {se.lineno}: {se.msg}"
+        if line_hint:
+            msg += f" (near '{line_hint[:80]}')"
+        if "expected 'except' or 'finally'" in str(se.msg):
+            msg += ". Check if your pasted script was truncated or has an unclosed try block."
+        sys.stdout.write(json.dumps({"ok": False, "error": msg}))
+        return
+
+    missing = _collect_required_imports(tree)
+    if missing:
+        mod_name, ln = missing[0]
+        sys.stdout.write(json.dumps({"ok": False, "error": f"ImportError at line {ln}: Module '{mod_name}' is not available in the isolated Python sandbox."}))
+        return
+
+    env = _prepare_sandbox_namespace("__opendeck_tool_check__")
+    exec(compile(source, "<opendeck_python_tool>", "exec"), env, env)
+    ToolsClass = env.get("Tools")
+    default_valves = {}
+    if ToolsClass is not None and hasattr(ToolsClass, "Valves"):
+        try:
+            v = ToolsClass.Valves()
+            if hasattr(v, "model_dump"):
+                default_valves = v.model_dump()
+            elif hasattr(v, "__dict__"):
+                default_valves = dict(v.__dict__)
+        except Exception:
+            pass
+    sys.stdout.write(json.dumps({"ok": True, "defaultValves": default_valves}, default=str))
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+`;
+
+/**
+ * Validates Python syntax, sandbox imports, and class instantiation using python3 -I
+ * so broken/truncated pastes or unsupported imports fail loudly on Inspect / Save.
+ */
+export async function inspectAndValidatePythonTool(
+  source: string,
+  preferredEntrypoint?: string
+): Promise<ParsedPythonTool> {
+  const normalized = normalizePythonSource(source);
+  const parsed = parseOpenWebUIPythonTool(normalized, preferredEntrypoint);
+
+  const checkResult = await new Promise<{ ok: boolean; error?: string; defaultValves?: Record<string, unknown> }>(
+    (resolve, reject) => {
+      const child = spawn('python3', ['-I', '-c', PYTHON_PREFLIGHT_VALIDATOR], {
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+          PATH: '/usr/bin:/bin:/usr/local/bin',
+          PYTHONDONTWRITEBYTECODE: '1',
+          PYTHONIOENCODING: 'utf-8',
+        },
+      });
+
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          child.kill('SIGKILL');
+          reject(new Error('Python validation timed out.'));
+        }
+      }, 6000);
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`Failed to run python3 validator: ${err.message}`));
+        }
+      });
+      child.on('close', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const trimmed = stdout.trim();
+        if (!trimmed) {
+          reject(new Error(stderr.trim() || 'Python validation produced no output.'));
+          return;
+        }
+        try {
+          resolve(JSON.parse(trimmed));
+        } catch {
+          reject(new Error(`Invalid validator output: ${trimmed.slice(0, 240)}`));
+        }
+      });
+
+      child.stdin.write(JSON.stringify({ source: normalized }));
+      child.stdin.end();
+    }
+  );
+
+  if (!checkResult.ok) {
+    throw new Error(checkResult.error || 'Invalid OpenWebUI Python tool script.');
+  }
+
+  return {
+    ...parsed,
+    defaultValves: checkResult.defaultValves || {},
   };
 }
 
@@ -489,7 +653,7 @@ def main():
     args = payload.get("args") or {}
     valves_override = payload.get("valves") or {}
 
-    env = {"__builtins__": _SAFE_BUILTINS, "__name__": "__opendeck_tool__"}
+    env = _prepare_sandbox_namespace("__opendeck_tool__")
     exec(compile(source, "<opendeck_python_tool>", "exec"), env, env)
 
     ToolsClass = env.get("Tools")
@@ -528,7 +692,7 @@ if __name__ == "__main__":
  * - Uses spawn(..., { shell: false })
  * - Passes code & args exclusively via stdin JSON
  * - Strips all host environment secrets (GEMINI_API_KEY, AUTH_SECRET, S3 credentials)
- * - Provides OpenWebUI shims (pydantic, typing, async/await, __user__, __event_emitter__, SSRF-safe requests/httpx)
+ * - Provides OpenWebUI shims (__future__, warnings, logging, dataclasses, pydantic, typing, async/await, __user__, __event_emitter__, SSRF-safe requests/httpx/aiohttp)
  */
 export async function executePythonToolIsolated(params: {
   source: string;
@@ -537,9 +701,10 @@ export async function executePythonToolIsolated(params: {
   valves?: Record<string, unknown>;
   timeoutMs?: number;
 }): Promise<unknown> {
-  validatePythonToolSource(params.source);
+  const normalized = normalizePythonSource(params.source);
+  validatePythonToolSource(normalized);
 
-  const timeoutMs = Math.min(15000, Math.max(1000, params.timeoutMs ?? 8000));
+  const timeoutMs = Math.min(25000, Math.max(1000, params.timeoutMs ?? 12000));
 
   return new Promise((resolve, reject) => {
     const child = spawn('python3', ['-I', '-c', PYTHON_SANDBOX_RUNNER], {
@@ -608,7 +773,7 @@ export async function executePythonToolIsolated(params: {
 
     child.stdin.write(
       JSON.stringify({
-        source: params.source,
+        source: normalized,
         entrypoint: params.entrypoint,
         args: params.args,
         valves: params.valves || {},

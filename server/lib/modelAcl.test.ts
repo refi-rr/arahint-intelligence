@@ -4,6 +4,7 @@ import {
   buildAccessibleModelsCatalog,
   canUserAccessModel,
   mergeMappedProfileConfig,
+  resolveLockedChatConfig,
 } from './modelAcl';
 import type { ModelProfileRecord, ProviderRecord } from '../types';
 
@@ -95,3 +96,26 @@ test('buildAccessibleModelsCatalog filters catalog per user and mergeMappedProfi
   assert.deepEqual(merged.toolIds, ['tool-py-1', 'tool-calc']);
   assert.equal(merged.systemPrompt, 'Follow ops runbooks.\n\nBe concise.');
 });
+
+test('resolveLockedChatConfig strictly derives knowledge, tools, and skills from Model Profile only', () => {
+  const lockedProfile = resolveLockedChatConfig({
+    profile: restrictedProfile,
+    chatSystemPrompt: 'Answer concisely.',
+    chatModelParams: { temperature: 0.2 },
+  });
+  assert.deepEqual(lockedProfile.collectionIds, ['col-ops']);
+  assert.deepEqual(lockedProfile.toolIds, ['tool-py-1']);
+  assert.deepEqual(lockedProfile.skillIds, []);
+  assert.equal(lockedProfile.systemPrompt, 'Follow ops runbooks.\n\nAnswer concisely.');
+  assert.equal(lockedProfile.modelParams.temperature, 0.2);
+
+  const lockedBase = resolveLockedChatConfig({
+    profile: null,
+    chatSystemPrompt: 'Hello',
+  });
+  assert.deepEqual(lockedBase.collectionIds, []);
+  assert.deepEqual(lockedBase.toolIds, []);
+  assert.deepEqual(lockedBase.skillIds, []);
+  assert.equal(lockedBase.systemPrompt, 'Hello');
+});
+

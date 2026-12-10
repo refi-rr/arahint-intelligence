@@ -29,6 +29,7 @@ export async function executeToolDefinition(params: {
         source: params.tool.pythonCode,
         entrypoint: params.tool.pythonEntrypoint || params.tool.name,
         args: params.args,
+        valves: params.tool.valves || {},
       });
     } else if (params.tool.kind === 'builtin') {
       switch (params.tool.name) {

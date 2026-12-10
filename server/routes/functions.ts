@@ -12,6 +12,7 @@ import {
   executePythonFunctionIsolated,
   parseOpenWebUIPythonFunction,
 } from '../lib/pythonFunctionEngine.ts';
+import { MAX_PYTHON_SOURCE_LENGTH, normalizePythonSource } from '../lib/pythonToolEngine.ts';
 import { requireAdmin, requireAuth } from '../middleware/auth.ts';
 
 export const functionsRouter = Router();
@@ -25,7 +26,7 @@ const createFunctionSchema = z.object({
   name: z.string().trim().min(2, 'Function name is required').max(80),
   description: z.string().trim().max(300).optional().default(''),
   type: z.enum(['filter', 'pipe', 'action']),
-  pythonCode: z.string().trim().min(10, 'Python code is required').max(100000),
+  pythonCode: z.string().trim().min(10, 'Python code is required').max(MAX_PYTHON_SOURCE_LENGTH),
   valves: z.record(z.string(), z.unknown()).optional().default({}),
   isGlobal: z.boolean().optional().default(false),
   enabled: z.boolean().optional().default(true),
@@ -34,7 +35,7 @@ const createFunctionSchema = z.object({
 const updateFunctionSchema = z.object({
   name: z.string().trim().min(2).max(80).optional(),
   description: z.string().trim().max(300).optional(),
-  pythonCode: z.string().trim().min(10).max(100000).optional(),
+  pythonCode: z.string().trim().min(10).max(MAX_PYTHON_SOURCE_LENGTH).optional(),
   valves: z.record(z.string(), z.unknown()).optional(),
   isGlobal: z.boolean().optional(),
   enabled: z.boolean().optional(),
@@ -69,9 +70,10 @@ functionsRouter.post('/', requireAuth(), requireAdmin, (req, res) => {
     return;
   }
 
+  const normalizedCode = normalizePythonSource(parsed.data.pythonCode);
   let meta;
   try {
-    meta = parseOpenWebUIPythonFunction(parsed.data.pythonCode, parsed.data.type);
+    meta = parseOpenWebUIPythonFunction(normalizedCode, parsed.data.type);
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Invalid Python function source.',
@@ -81,6 +83,7 @@ functionsRouter.post('/', requireAuth(), requireAdmin, (req, res) => {
 
   const fn = createFunctionRecord({
     ...parsed.data,
+    pythonCode: normalizedCode,
     description: parsed.data.description || meta.description,
     createdBy: req.auth!.user.id,
   });
@@ -102,9 +105,12 @@ functionsRouter.patch('/:id', requireAuth(), requireAdmin, (req, res) => {
     return;
   }
 
+  const nextPatch = { ...parsed.data };
   if (parsed.data.pythonCode !== undefined) {
+    const normalizedCode = normalizePythonSource(parsed.data.pythonCode);
     try {
-      parseOpenWebUIPythonFunction(parsed.data.pythonCode, existing.type);
+      parseOpenWebUIPythonFunction(normalizedCode, existing.type);
+      nextPatch.pythonCode = normalizedCode;
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Invalid Python function source.',
@@ -113,7 +119,7 @@ functionsRouter.patch('/:id', requireAuth(), requireAdmin, (req, res) => {
     }
   }
 
-  const fn = updateFunctionRecord(existing.id, parsed.data);
+  const fn = updateFunctionRecord(existing.id, nextPatch);
   res.json({ function: fn });
 });
 

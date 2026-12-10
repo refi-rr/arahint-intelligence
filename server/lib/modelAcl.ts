@@ -183,3 +183,58 @@ export function mergeMappedProfileConfig(params: {
   return { collectionIds, toolIds, skillIds, modelParams, systemPrompt };
 }
 
+/**
+ * Resolves chat runtime configuration strictly from the assigned Model Profile (if any),
+ * preventing ad-hoc Knowledge, Tool, or Skill selection from the Chat screen.
+ */
+export function resolveLockedChatConfig(params: {
+  profile: ModelProfileRecord | null;
+  chatSystemPrompt?: string;
+  chatModelParams?: ModelParameters;
+}): {
+  collectionIds: string[];
+  toolIds: string[];
+  skillIds: string[];
+  modelParams: ModelParameters;
+  systemPrompt: string;
+} {
+  const chatParams = params.chatModelParams || {};
+  const chatSys = (params.chatSystemPrompt || '').trim();
+
+  if (!params.profile) {
+    return {
+      collectionIds: [],
+      toolIds: [],
+      skillIds: [],
+      modelParams: chatParams,
+      systemPrompt: chatSys,
+    };
+  }
+
+  const profileParams = params.profile.modelParams || {};
+  const modelParams: ModelParameters = {
+    ...profileParams,
+    ...Object.fromEntries(
+      Object.entries(chatParams).filter(([, v]) => v !== undefined)
+    ),
+    customParams: {
+      ...(profileParams.customParams || {}),
+      ...(chatParams.customParams || {}),
+    },
+  };
+  if (modelParams.customParams && Object.keys(modelParams.customParams).length === 0) {
+    delete modelParams.customParams;
+  }
+
+  const systemPrompt = [params.profile.systemPrompt.trim(), chatSys]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return {
+    collectionIds: [...params.profile.knowledgeIds],
+    toolIds: [...params.profile.toolIds],
+    skillIds: [...(params.profile.skillIds || [])],
+    modelParams,
+    systemPrompt,
+  };
+}

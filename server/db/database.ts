@@ -164,6 +164,7 @@ export function getDb(): DatabaseSync {
       webhook_method TEXT NOT NULL DEFAULT 'POST',
       python_code TEXT NOT NULL DEFAULT '',
       python_entrypoint TEXT NOT NULL DEFAULT '',
+      valves_json TEXT NOT NULL DEFAULT '{}',
       parameters_json TEXT NOT NULL,
       enabled INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
@@ -209,6 +210,7 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'users', 'allowed_models_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'tools', 'python_code', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'tools', 'python_entrypoint', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'tools', 'valves_json', "TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, 'model_profiles', 'skill_ids_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'model_profiles', 'params_json', "TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, 'chats', 'skill_ids_json', "TEXT NOT NULL DEFAULT '[]'");
@@ -1093,6 +1095,14 @@ export function getSearchableChunks(collectionIds?: string[]) {
 
 // --- Tools (Workspace-wide, Admin-authored) ---
 function mapTool(row: Record<string, unknown>): ToolDefinitionRecord {
+  let valves: Record<string, unknown> = {};
+  try {
+    valves = row.valves_json
+      ? (JSON.parse(String(row.valves_json)) as Record<string, unknown>)
+      : {};
+  } catch {
+    valves = {};
+  }
   return {
     id: String(row.id),
     userId: String(row.user_id),
@@ -1103,6 +1113,7 @@ function mapTool(row: Record<string, unknown>): ToolDefinitionRecord {
     webhookMethod: (row.webhook_method || 'POST') as 'POST' | 'GET',
     pythonCode: String(row.python_code || ''),
     pythonEntrypoint: String(row.python_entrypoint || ''),
+    valves,
     parameters: JSON.parse(String(row.parameters_json)) as ToolParametersSchema,
     enabled: Boolean(row.enabled),
     createdAt: String(row.created_at),
@@ -1137,6 +1148,7 @@ export function createToolRecord(input: {
   webhookMethod?: 'POST' | 'GET';
   pythonCode?: string;
   pythonEntrypoint?: string;
+  valves?: Record<string, unknown>;
   parameters: ToolParametersSchema;
   enabled?: boolean;
 }): ToolDefinitionRecord {
@@ -1151,6 +1163,7 @@ export function createToolRecord(input: {
     webhookMethod: input.webhookMethod || 'POST',
     pythonCode: input.pythonCode || '',
     pythonEntrypoint: input.pythonEntrypoint?.trim() || '',
+    valves: input.valves || {},
     parameters: input.parameters,
     enabled: input.enabled ?? true,
     createdAt: new Date().toISOString(),
@@ -1158,8 +1171,8 @@ export function createToolRecord(input: {
   db.prepare(
     `INSERT INTO tools (
        id, user_id, name, description, kind, webhook_url, webhook_method,
-       python_code, python_entrypoint, parameters_json, enabled, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       python_code, python_entrypoint, valves_json, parameters_json, enabled, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     rec.id,
     rec.userId,
@@ -1170,6 +1183,7 @@ export function createToolRecord(input: {
     rec.webhookMethod,
     rec.pythonCode,
     rec.pythonEntrypoint,
+    JSON.stringify(rec.valves || {}),
     JSON.stringify(rec.parameters),
     rec.enabled ? 1 : 0,
     rec.createdAt
@@ -1186,6 +1200,7 @@ export function updateToolRecordAny(
     webhookMethod: 'POST' | 'GET';
     pythonCode: string;
     pythonEntrypoint: string;
+    valves: Record<string, unknown>;
     parameters: ToolParametersSchema;
     enabled: boolean;
   }>
@@ -1202,13 +1217,14 @@ export function updateToolRecordAny(
     pythonCode: patch.pythonCode !== undefined ? patch.pythonCode : existing.pythonCode,
     pythonEntrypoint:
       patch.pythonEntrypoint !== undefined ? patch.pythonEntrypoint.trim() : existing.pythonEntrypoint,
+    valves: patch.valves !== undefined ? patch.valves : existing.valves || {},
     parameters: patch.parameters ?? existing.parameters,
     enabled: patch.enabled !== undefined ? patch.enabled : existing.enabled,
   };
   db.prepare(
     `UPDATE tools
      SET name = ?, description = ?, webhook_url = ?, webhook_method = ?,
-         python_code = ?, python_entrypoint = ?, parameters_json = ?, enabled = ?
+         python_code = ?, python_entrypoint = ?, valves_json = ?, parameters_json = ?, enabled = ?
      WHERE id = ?`
   ).run(
     updated.name,
@@ -1217,6 +1233,7 @@ export function updateToolRecordAny(
     updated.webhookMethod,
     updated.pythonCode,
     updated.pythonEntrypoint,
+    JSON.stringify(updated.valves || {}),
     JSON.stringify(updated.parameters),
     updated.enabled ? 1 : 0,
     id

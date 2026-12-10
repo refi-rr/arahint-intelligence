@@ -1,6 +1,10 @@
 import { spawn } from 'node:child_process';
 import { PYTHON_OPENWEBUI_SHIM } from './pythonSandboxShim.ts';
-import { MAX_PYTHON_SOURCE_LENGTH, stripPythonCommentsAndStrings } from './pythonToolEngine.ts';
+import {
+  MAX_PYTHON_SOURCE_LENGTH,
+  normalizePythonSource,
+  stripPythonCommentsAndStrings,
+} from './pythonToolEngine.ts';
 
 export type FunctionType = 'filter' | 'pipe' | 'action';
 
@@ -18,7 +22,7 @@ const BLOCKED_FUNCTION_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
     reason: 'Restricted low-level system module import is not permitted in Python functions.',
   },
   {
-    pattern: /\b(__import__|eval|exec|compile|open|breakpoint|globals|locals|delattr)\s*\(/,
+    pattern: /(?<!\bdef\s+)(?<![.\w])(__import__|eval|exec|compile|open|breakpoint|globals|locals|delattr)\s*\(/,
     reason: 'Restricted builtin call is not permitted in Python functions.',
   },
   {
@@ -28,12 +32,13 @@ const BLOCKED_FUNCTION_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
 ];
 
 export function validatePythonFunctionSource(source: string): { ok: boolean; error?: string } {
-  const trimmed = source.trim();
+  const normalized = normalizePythonSource(source);
+  const trimmed = normalized.trim();
   if (!trimmed) return { ok: false, error: 'Python function code cannot be empty.' };
   if (trimmed.length > MAX_PYTHON_SOURCE_LENGTH) {
-    return { ok: false, error: 'Python function exceeds 100KB limit.' };
+    return { ok: false, error: 'Python function exceeds 200KB limit.' };
   }
-  const codeOnly = stripPythonCommentsAndStrings(source);
+  const codeOnly = stripPythonCommentsAndStrings(normalized);
   for (const rule of BLOCKED_FUNCTION_PATTERNS) {
     if (rule.pattern.test(codeOnly)) {
       return { ok: false, error: rule.reason };
@@ -52,12 +57,13 @@ export function parseOpenWebUIPythonFunction(
   source: string,
   expectedType?: FunctionType
 ): ParsedPythonFunctionMeta {
-  const validation = validatePythonFunctionSource(source);
+  const normalized = normalizePythonSource(source);
+  const validation = validatePythonFunctionSource(normalized);
   if (!validation.ok) {
     throw new Error(validation.error || 'Unsafe Python function source.');
   }
 
-  const codeOnly = stripPythonCommentsAndStrings(source);
+  const codeOnly = stripPythonCommentsAndStrings(normalized);
   const classMatch = codeOnly.match(/\bclass\s+(Filter|Pipe|Action)\s*(?:\([^)]*\))?\s*:/);
   if (!classMatch) {
     throw new Error(
@@ -92,7 +98,7 @@ export function parseOpenWebUIPythonFunction(
     );
   }
 
-  const docMatch = source.match(
+  const docMatch = normalized.match(
     /class\s+(?:Filter|Pipe|Action)[^:]*:\s*\n\s*(?:"""([\s\S]*?)"""|'''([\s\S]*?)''')/
   );
   const description = (docMatch?.[1] || docMatch?.[2] || '').trim().replace(/\s+/g, ' ');
@@ -117,7 +123,7 @@ def main():
     user = payload.get("user", {})
     valves = payload.get("valves", {})
 
-    ns = {"__builtins__": _SAFE_BUILTINS, "__name__": "__opendeck_function__"}
+    ns = _prepare_sandbox_namespace("__opendeck_function__")
     exec(compile(source, "<opendeck_function>", "exec"), ns, ns)
 
     cls = ns.get(class_name)

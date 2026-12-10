@@ -7,7 +7,12 @@ import {
   listAllTools,
   updateToolRecordAny,
 } from '../db/database.ts';
-import { parseOpenWebUIPythonTool } from '../lib/pythonToolEngine.ts';
+import {
+  inspectAndValidatePythonTool,
+  MAX_PYTHON_SOURCE_LENGTH,
+  normalizePythonSource,
+  parseOpenWebUIPythonTool,
+} from '../lib/pythonToolEngine.ts';
 import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
 import { requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { executeToolDefinition } from '../services/tools.ts';
@@ -48,8 +53,12 @@ const createPythonToolSchema = z.object({
     .regex(/^[a-zA-Z][a-zA-Z0-9_]{1,48}$/, 'Tool name must be snake_case or camelCase identifier')
     .optional(),
   description: z.string().trim().max(400).optional(),
-  pythonCode: z.string().min(10, 'Python tool source code is required').max(100000),
+  pythonCode: z
+    .string()
+    .min(10, 'Python tool source code is required')
+    .max(MAX_PYTHON_SOURCE_LENGTH, 'Python tool source exceeds 200KB limit.'),
   pythonEntrypoint: z.string().trim().optional(),
+  valves: z.record(z.string(), z.unknown()).optional(),
   enabled: z.boolean().optional().default(true),
 });
 
@@ -62,8 +71,13 @@ const updateToolSchema = z.object({
   description: z.string().trim().min(5).max(400).optional(),
   webhookUrl: z.string().trim().url().optional(),
   webhookMethod: z.enum(['POST', 'GET']).optional(),
-  pythonCode: z.string().min(10).max(100000).optional(),
+  pythonCode: z
+    .string()
+    .min(10)
+    .max(MAX_PYTHON_SOURCE_LENGTH, 'Python tool source exceeds 200KB limit.')
+    .optional(),
   pythonEntrypoint: z.string().trim().optional(),
+  valves: z.record(z.string(), z.unknown()).optional(),
   parameters: paramSchema.optional(),
   enabled: z.boolean().optional(),
 });
@@ -73,9 +87,12 @@ toolsRouter.get('/', requireAuth(), (_req, res) => {
   res.json({ tools });
 });
 
-toolsRouter.post('/inspect-python', requireAuth(), requireAdmin, (req, res) => {
+toolsRouter.post('/inspect-python', requireAuth(), requireAdmin, async (req, res) => {
   const schema = z.object({
-    pythonCode: z.string().min(10, 'Python tool source code is required').max(100000),
+    pythonCode: z
+      .string()
+      .min(10, 'Python tool source code is required')
+      .max(MAX_PYTHON_SOURCE_LENGTH, 'Python tool source exceeds 200KB limit.'),
     pythonEntrypoint: z.string().trim().optional(),
   });
   const parsed = schema.safeParse(req.body);
@@ -84,8 +101,9 @@ toolsRouter.post('/inspect-python', requireAuth(), requireAdmin, (req, res) => {
     return;
   }
   try {
-    const inspected = parseOpenWebUIPythonTool(
-      parsed.data.pythonCode,
+    const normalizedCode = normalizePythonSource(parsed.data.pythonCode);
+    const inspected = await inspectAndValidatePythonTool(
+      normalizedCode,
       parsed.data.pythonEntrypoint
     );
     res.json(inspected);
@@ -97,7 +115,7 @@ toolsRouter.post('/inspect-python', requireAuth(), requireAdmin, (req, res) => {
 });
 
 // Admin-only: Create either an OpenWebUI Python `class Tools:` script or an HTTPS Webhook tool
-toolsRouter.post('/', requireAuth(), requireAdmin, (req, res) => {
+toolsRouter.post('/', requireAuth(), requireAdmin, async (req, res) => {
   const kind = req.body?.kind === 'python' ? 'python' : 'webhook';
 
   if (kind === 'python') {
@@ -108,24 +126,30 @@ toolsRouter.post('/', requireAuth(), requireAdmin, (req, res) => {
     }
 
     try {
-      const inspected = parseOpenWebUIPythonTool(
-        parsed.data.pythonCode,
+      const normalizedCode = normalizePythonSource(parsed.data.pythonCode);
+      const inspected = await inspectAndValidatePythonTool(
+        normalizedCode,
         parsed.data.pythonEntrypoint
       );
+      const mergedValves = {
+        ...(inspected.defaultValves || {}),
+        ...(parsed.data.valves || {}),
+      };
       const tool = createToolRecord({
         userId: req.auth!.user.id,
         kind: 'python',
         name: parsed.data.name || inspected.entrypoint,
         description: parsed.data.description?.trim() || inspected.description,
-        pythonCode: parsed.data.pythonCode,
+        pythonCode: normalizedCode,
         pythonEntrypoint: inspected.entrypoint,
+        valves: mergedValves,
         parameters: inspected.parameters,
         enabled: parsed.data.enabled,
       });
       res.status(201).json({ tool });
     } catch (err) {
       res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to parse OpenWebUI Python tool.',
+        error: err instanceof Error ? err.message : 'Failed to validate OpenWebUI Python tool.',
       });
     }
     return;
@@ -158,7 +182,7 @@ toolsRouter.post('/', requireAuth(), requireAdmin, (req, res) => {
 });
 
 // Admin-only: Update or toggle any tool
-toolsRouter.patch('/:id', requireAuth(), requireAdmin, (req, res) => {
+toolsRouter.patch('/:id', requireAuth(), requireAdmin, async (req, res) => {
   const existing = getToolByIdAny(String(req.params.id));
   if (!existing) {
     res.status(404).json({ error: 'Tool not found.' });
@@ -182,15 +206,21 @@ toolsRouter.patch('/:id', requireAuth(), requireAdmin, (req, res) => {
   if (existing.kind === 'python') {
     if (parsed.data.pythonCode !== undefined) {
       try {
-        const inspected = parseOpenWebUIPythonTool(
-          parsed.data.pythonCode,
+        const normalizedCode = normalizePythonSource(parsed.data.pythonCode);
+        const inspected = await inspectAndValidatePythonTool(
+          normalizedCode,
           parsed.data.pythonEntrypoint || existing.pythonEntrypoint
         );
+        const nextValves =
+          parsed.data.valves !== undefined
+            ? parsed.data.valves
+            : { ...(inspected.defaultValves || {}), ...(existing.valves || {}) };
         const updated = updateToolRecordAny(existing.id, {
           name: parsed.data.name || inspected.entrypoint,
           description: parsed.data.description || inspected.description,
-          pythonCode: parsed.data.pythonCode,
+          pythonCode: normalizedCode,
           pythonEntrypoint: inspected.entrypoint,
+          valves: nextValves,
           parameters: inspected.parameters,
           enabled: parsed.data.enabled,
         });
@@ -204,9 +234,27 @@ toolsRouter.patch('/:id', requireAuth(), requireAdmin, (req, res) => {
       }
     }
 
+    let nextParameters = existing.parameters;
+    let nextEntrypoint = existing.pythonEntrypoint;
+    if (parsed.data.pythonEntrypoint && parsed.data.pythonEntrypoint !== existing.pythonEntrypoint) {
+      try {
+        const reparsed = parseOpenWebUIPythonTool(existing.pythonCode, parsed.data.pythonEntrypoint);
+        nextParameters = reparsed.parameters;
+        nextEntrypoint = reparsed.entrypoint;
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid Python entrypoint.',
+        });
+        return;
+      }
+    }
+
     const updated = updateToolRecordAny(existing.id, {
       name: parsed.data.name,
       description: parsed.data.description,
+      pythonEntrypoint: nextEntrypoint,
+      parameters: nextParameters,
+      valves: parsed.data.valves,
       enabled: parsed.data.enabled,
     });
     res.json({ tool: updated });

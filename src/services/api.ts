@@ -526,6 +526,7 @@ export const api = {
       description: string;
       parameters: ToolParametersSchema;
       hasValves: boolean;
+      defaultValves?: Record<string, unknown>;
     }>('/api/tools/inspect-python', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -549,6 +550,7 @@ export const api = {
     description?: string;
     pythonCode: string;
     pythonEntrypoint?: string;
+    valves?: Record<string, unknown>;
     enabled?: boolean;
   }) =>
     request<{ tool: ToolDefinition }>('/api/tools', {
@@ -565,6 +567,7 @@ export const api = {
       webhookMethod: 'POST' | 'GET';
       pythonCode: string;
       pythonEntrypoint: string;
+      valves: Record<string, unknown>;
       parameters: ToolParametersSchema;
       enabled: boolean;
     }>

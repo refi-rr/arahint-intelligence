@@ -180,6 +180,7 @@ export interface ToolDefinition {
   webhookMethod: 'POST' | 'GET';
   pythonCode: string;
   pythonEntrypoint: string;
+  valves?: Record<string, unknown>;
   parameters: ToolParametersSchema;
   enabled: boolean;
   createdAt: string;

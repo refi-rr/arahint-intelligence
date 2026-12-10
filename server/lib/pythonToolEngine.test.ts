@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   executePythonToolIsolated,
+  inspectAndValidatePythonTool,
   parseOpenWebUIPythonTool,
   validatePythonToolSource,
 } from './pythonToolEngine.ts';
@@ -66,8 +67,67 @@ class Tools:
 
     def check_private_ssrf(self, target_url: str) -> str:
         """Attempt outbound fetch to validate SSRF guardrails."""
-        resp = requests.get(target_url, timeout=3)
+        resp = requests.get(target_url, timeout=(2, 3))
         return resp.text
+`;
+
+const CRYPTO_TRADING_STYLE_TOOL = `from __future__ import annotations
+
+import warnings
+import logging
+from dataclasses import dataclass
+from enum import Enum
+import aiohttp
+from pydantic import BaseModel, Field
+
+warnings.filterwarnings("ignore")
+logger = logging.getLogger(__name__)
+
+
+class Bias(str, Enum):
+    BULLISH = "bullish"
+    BEARISH = "bearish"
+
+
+@dataclass
+class SwingSignal:
+    symbol: str
+    bias: Bias
+    confidence: float
+
+
+class FakeExchangeClient:
+    def open(self) -> str:
+        return "client-open-ok"
+
+
+class Tools:
+    class Valves(BaseModel):
+        EXCHANGE: str = Field(default="binance")
+        API_KEY: str = Field(default="default-key")
+
+    def __init__(self):
+        self.valves = self.Valves()
+
+    async def trading_analyst(self, symbol: str = "BTCUSDT", target_url: str = "http://127.0.0.1:8080") -> dict:
+        """Analyze crypto market structure asynchronously with __future__, warnings, dataclass, and aiohttp."""
+        logger.info("Analyzing %s on %s", symbol, self.valves.EXCHANGE)
+        sig = SwingSignal(symbol=symbol, bias=Bias.BULLISH, confidence=0.87)
+        client_status = FakeExchangeClient().open()
+        ssrf_blocked = False
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            try:
+                await session.get(target_url)
+            except Exception as err:
+                ssrf_blocked = "Blocked" in str(err)
+        return {
+            "symbol": sig.symbol,
+            "bias": sig.bias.value,
+            "exchange": self.valves.EXCHANGE,
+            "api_key": self.valves.API_KEY,
+            "client_status": client_status,
+            "ssrf_blocked": ssrf_blocked,
+        }
 `;
 
 test('parseOpenWebUIPythonTool parses real OpenWebUI script with Valves, typing, async def, and multiline params', () => {
@@ -109,6 +169,50 @@ test('executePythonToolIsolated runs async OpenWebUI tool with pydantic Valves, 
   assert.equal(result.tax, 27.5);
   assert.equal(result.total, 277.5);
   assert.equal(result.env, 'safe-default');
+});
+
+test('executePythonToolIsolated supports __future__, warnings, logging, dataclass, aiohttp, method .open(), CRLF, and Valves overrides', async () => {
+  const crlfScript = CRYPTO_TRADING_STYLE_TOOL.replace(/\n/g, '\r\n');
+  const inspected = await inspectAndValidatePythonTool(crlfScript);
+  assert.equal(inspected.entrypoint, 'trading_analyst');
+  assert.equal(inspected.hasValves, true);
+  assert.deepEqual(inspected.defaultValves, { EXCHANGE: 'binance', API_KEY: 'default-key' });
+
+  const result = (await executePythonToolIsolated({
+    source: crlfScript,
+    entrypoint: 'trading_analyst',
+    args: { symbol: 'ETHUSDT' },
+    valves: { EXCHANGE: 'bybit', API_KEY: 'custom-override' },
+  })) as Record<string, unknown>;
+
+  assert.equal(result.symbol, 'ETHUSDT');
+  assert.equal(result.bias, 'bullish');
+  assert.equal(result.exchange, 'bybit');
+  assert.equal(result.api_key, 'custom-override');
+  assert.equal(result.client_status, 'client-open-ok');
+  assert.equal(result.ssrf_blocked, true);
+});
+
+test('inspectAndValidatePythonTool fails loudly with line number on truncated try block SyntaxError and missing modules', async () => {
+  const truncatedTry = `class Tools:
+    def fetch(self, symbol: str) -> dict:
+        try:
+            x = symbol.upper()
+`;
+  await assert.rejects(
+    inspectAndValidatePythonTool(truncatedTry),
+    /SyntaxError at line/i
+  );
+
+  const missingMod = `import non_existent_magic_pkg
+class Tools:
+    def run(self) -> str:
+        return "hi"
+`;
+  await assert.rejects(
+    inspectAndValidatePythonTool(missingMod),
+    /ImportError at line 1: Module 'non_existent_magic_pkg' is not available/i
+  );
 });
 
 test('executePythonToolIsolated blocks SSRF loopback and cloud metadata URLs inside requests shim', async () => {
@@ -153,3 +257,4 @@ class Tools:
     /Restricted/
   );
 });
+
