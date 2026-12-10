@@ -1,8 +1,12 @@
 node_modules
 dist
+dev-dist
+A
 .env
 data
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
 .playwright-cli
+trivy-fs.txt
+gitleaks-report.json

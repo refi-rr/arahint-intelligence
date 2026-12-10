@@ -15,14 +15,26 @@ ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
 
 RUN npm run build
 
-# Stage 2: Serve Frontend on Port 8120 and reverse-proxy /api & /metrics to Backend
-FROM nginx:1.27-alpine
+# Stage 2: Serve Frontend on Port 8120 as non-root user and reverse-proxy /api & /metrics to Backend
+FROM nginx:alpine
 
-COPY deploy/nginx-frontend.conf /etc/nginx/templates/default.conf.template
-COPY --from=builder /app/dist /usr/share/nginx/html
+# Upgrade Alpine packages (patches busybox CVE-2026-140044) and configure writable paths for non-root USER nginx
+RUN apk update \
+  && apk upgrade --no-cache \
+  && sed -i 's|/var/run/nginx.pid|/tmp/nginx.pid|g; s|/run/nginx.pid|/tmp/nginx.pid|g' /etc/nginx/nginx.conf \
+  && mkdir -p /var/cache/nginx /var/log/nginx /etc/nginx/conf.d /tmp/nginx \
+  && chown -R nginx:nginx /var/cache/nginx /var/log/nginx /etc/nginx/conf.d /etc/nginx/nginx.conf /usr/share/nginx/html /tmp/nginx
+
+COPY --chown=nginx:nginx deploy/nginx-frontend.conf /etc/nginx/templates/default.conf.template
+COPY --from=builder --chown=nginx:nginx /app/dist /usr/share/nginx/html
 
 ENV BACKEND_UPSTREAM=http://arahint-backend:3000
 
 EXPOSE 8120
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["wget", "-qO-", "http://127.0.0.1:8120/"]
+
+USER nginx
 
 CMD ["nginx", "-g", "daemon off;"]

@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export interface ServerConfig {
@@ -39,8 +41,21 @@ function cleanEnv(raw: string | undefined): string {
   return trimmed;
 }
 
+function resolveWritableDataDir(preferredDir: string): string {
+  try {
+    fs.mkdirSync(preferredDir, { recursive: true });
+    fs.accessSync(preferredDir, fs.constants.W_OK);
+    return preferredDir;
+  } catch {
+    const fallbackDir = path.join(os.tmpdir(), 'arahint-data');
+    fs.mkdirSync(fallbackDir, { recursive: true });
+    return fallbackDir;
+  }
+}
+
 export function loadConfig(): ServerConfig {
-  const dataDir = path.resolve(process.cwd(), cleanEnv(process.env.DATA_DIR) || './data');
+  const requestedDataDir = path.resolve(process.cwd(), cleanEnv(process.env.DATA_DIR) || './data');
+  const dataDir = resolveWritableDataDir(requestedDataDir);
   const uploadsDir = path.resolve(dataDir, 'uploads');
   const dbPath = path.resolve(dataDir, 'opendeck.sqlite');
   const extraSqliteDirs = cleanEnv(process.env.ALLOWED_SQLITE_DIRS)
