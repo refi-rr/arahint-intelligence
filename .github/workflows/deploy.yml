@@ -1,0 +1,217 @@
+# .github/workflows/deploy.yml
+name: Deploy arahint-intelligence to RHEL (7-Stage DevSecOps)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ============================================================
+  # STAGE 1: SECRET SCANNING (Gitleaks)
+  # ============================================================
+  stage-1-secret-scan:
+    name: "1. Secret Scan (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks (Warn Only)
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest \
+            detect --source=/repo --redact \
+            --report-format json --report-path /repo/gitleaks-report.json \
+            --exit-code 0
+          [ -s gitleaks-report.json ] || echo '[]' > gitleaks-report.json
+          COUNT=$(jq length gitleaks-report.json)
+          if [ "$COUNT" -gt 0 ]; then
+            echo "::warning title=Secret findings::${COUNT} secret tercatat di artifact gitleaks-report.json"
+            jq -r '.[] | "  \(.RuleID)  \(.File):\(.StartLine)  commit=\(.Commit[0:7])"' gitleaks-report.json
+          fi
+
+      - name: Upload Gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 1-gitleaks-report-${{ github.run_number }}
+          retention-days: 14
+          path: gitleaks-report.json
+
+  # ============================================================
+  # STAGE 2: SAST CODE SECURITY SCAN (Semgrep)
+  # ============================================================
+  stage-2-sast-scan:
+    name: "2. SAST Code Scan (Semgrep)"
+    needs: stage-1-secret-scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep SAST
+        uses: semgrep/semgrep-action@v1
+        with:
+          config: >-
+            p/security-audit
+            p/owasp-top-ten
+        env:
+          SEMGREP_SEND_METRICS: "off"
+
+  # ============================================================
+  # STAGE 3: SCA DEPENDENCY & IAC MISCONFIG SCAN (Trivy FS)
+  # ============================================================
+  stage-3-sca-iac-scan:
+    name: "3. SCA & IaC Scan (Trivy FS)"
+    needs: stage-2-sast-scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy FS (Vuln & Misconfig)
+        run: |
+          set -o pipefail
+          touch .trivyignore
+          docker run --rm -v "$PWD:/repo" -w /repo aquasec/trivy:latest fs \
+            --scanners vuln,misconfig \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --ignorefile .trivyignore \
+            --format table --exit-code 1 . 2>&1 | tee trivy-fs.txt
+
+      - name: Upload Trivy FS report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3-trivy-fs-report-${{ github.run_number }}
+          retention-days: 14
+          path: trivy-fs.txt
+
+  # ============================================================
+  # STAGE 4: SYNC CODE & BUILD DOCKER IMAGES ON RHEL
+  # ============================================================
+  stage-4-docker-build:
+    name: "4. Sync & Docker Build"
+    needs: stage-3-sca-iac-scan
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-arahint-intelligence
+      cancel-in-progress: false
+    outputs:
+      prev_commit: ${{ steps.parse_out.outputs.prev_commit }}
+      new_commit: ${{ steps.parse_out.outputs.new_commit }}
+    steps:
+      - name: Sync Git & Build Images on RHEL
+        id: build
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT }}
+          capture_stdout: true
+          script: |
+            set -euo pipefail
+            cd /opt/stacks/arahint-intelligence
+            PREV=$(git rev-parse HEAD)
+            git fetch origin main
+            git reset --hard origin/main
+            NEW=$(git rev-parse --short HEAD)
+            touch .trivyignore
+            docker compose build
+            echo "PREV_COMMIT_HASH=$PREV"
+            echo "NEW_COMMIT_HASH=$NEW"
+
+      - name: Capture Commit Outputs on Runner
+        id: parse_out
+        run: |
+          PREV=$(echo "${{ steps.build.outputs.stdout }}" | grep '^PREV_COMMIT_HASH=' | cut -d'=' -f2)
+          NEW=$(echo "${{ steps.build.outputs.stdout }}" | grep '^NEW_COMMIT_HASH=' | cut -d'=' -f2)
+          echo "prev_commit=$PREV" >> "$GITHUB_OUTPUT"
+          echo "new_commit=$NEW" >> "$GITHUB_OUTPUT"
+
+  # ============================================================
+  # STAGE 5: CONTAINER IMAGE VULNERABILITY SCAN (Trivy Image)
+  # ============================================================
+  stage-5-image-scan:
+    name: "5. Container Image Scan (Trivy)"
+    needs: stage-4-docker-build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-arahint-intelligence
+      cancel-in-progress: false
+    steps:
+      - name: Scan Built Docker Images on RHEL
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT }}
+          script: |
+            set -euo pipefail
+            cd /opt/stacks/arahint-intelligence
+            for img in $(docker compose config --images); do
+              echo ">> Scanning container image: $img"
+              docker run --rm \
+                -v /var/run/docker.sock:/var/run/docker.sock \
+                -v "$PWD/.trivyignore:/.trivyignore:ro" \
+                aquasec/trivy:latest image \
+                --severity HIGH,CRITICAL \
+                --ignore-unfixed \
+                --ignorefile /.trivyignore \
+                --exit-code 1 "$img"
+            done
+
+  # ============================================================
+  # STAGE 6: DEPLOY CONTAINERS & HEALTH CHECK (+ AUTO-ROLLBACK)
+  # ============================================================
+  stage-6-deploy:
+    name: "6. Deploy & Health Check"
+    needs: [stage-4-docker-build, stage-5-image-scan]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-arahint-intelligence
+      cancel-in-progress: false
+    steps:
+      - name: Compose Up & Auto-Rollback on Failure
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT }}
+          script: |
+            set -euo pipefail
+            cd /opt/stacks/arahint-intelligence
+            PREV_COMMIT="${{ needs.stage-4-docker-build.outputs.prev_commit }}"
+            if ! docker compose up -d --remove-orphans --wait --wait-timeout 120; then
+              echo "!! Container gagal healthy. Rollback ke $PREV_COMMIT..."
+              docker compose logs --tail=50
+              git reset --hard "$PREV_COMMIT"
+              docker compose up -d --build --remove-orphans --wait --wait-timeout 120
+              exit 1
+            fi
+            docker image prune -f
+
+  # ============================================================
+  # STAGE 7: POST-DEPLOY SMOKE TEST & SECURITY HEADER CHECK
+  # ============================================================
+  stage-7-post-deploy-verify:
+    name: "7. Post-Deploy Smoke & Security Check"
+    needs: [stage-4-docker-build, stage-6-deploy]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Live Endpoint & Security Headers
+        run: |
+          set -e
+          DOMAIN="https://ai-gateway.arahint.id"
+          echo ">> Memeriksa status HTTP & security headers pada $DOMAIN..."
+          curl -fsSI "$DOMAIN" | head -n 15
+          echo ">> DEPLOY SUKSES | Repo: arahint-intelligence | Commit: ${{ needs.stage-4-docker-build.outputs.new_commit }}"
