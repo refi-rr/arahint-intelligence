@@ -92,7 +92,7 @@ export const KnowledgeManager: React.FC<KnowledgeManagerProps> = ({
   // PostgreSQL pgvector state
   const [pgvector, setPgvector] = useState<PgVectorRuntimeSettings | null>(null);
   const [pgEnabled, setPgEnabled] = useState(false);
-  const [pgHost, setPgHost] = useState('arahint-postgres');
+  const [pgHost, setPgHost] = useState('host.docker.internal');
   const [pgPort, setPgPort] = useState(5432);
   const [pgDatabase, setPgDatabase] = useState('arahint');
   const [pgUser, setPgUser] = useState('arahint');
@@ -145,7 +145,7 @@ export const KnowledgeManager: React.FC<KnowledgeManagerProps> = ({
         if (pgCfg) {
           setPgvector(pgCfg);
           setPgEnabled(pgCfg.enabled);
-          setPgHost(pgCfg.host || 'arahint-postgres');
+          setPgHost(pgCfg.host || 'host.docker.internal');
           setPgPort(pgCfg.port || 5432);
           setPgDatabase(pgCfg.database || 'arahint');
           setPgUser(pgCfg.user || 'arahint');
@@ -951,10 +951,10 @@ export const KnowledgeManager: React.FC<KnowledgeManagerProps> = ({
                 <Database className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
                 <div>
                   <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
-                    1. PostgreSQL + pgvector Database (Vector Index)
+                    1. Host PostgreSQL + pgvector Database (Vector Index)
                   </h2>
                   <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
-                    Stores 768-dimensional vector embeddings with HNSW cosine and GIN keyword indexes. Pre-configured automatically in <code className="font-mono">docker-compose.yml</code> via <code className="font-mono">pgvector/pgvector:pg16</code>.
+                    Connects directly to PostgreSQL (<code className="font-mono">pgvector</code>) already running on your host server (<code className="font-mono">host.docker.internal:5432</code> from Docker or <code className="font-mono">127.0.0.1:5432</code> on native host).
                   </p>
                 </div>
               </div>
@@ -989,7 +989,7 @@ export const KnowledgeManager: React.FC<KnowledgeManagerProps> = ({
                       onChange={(e) => setPgEnabled(e.target.checked)}
                       className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                     />
-                    <span>Enable PostgreSQL pgvector container for vector indexing</span>
+                    <span>Enable Host PostgreSQL pgvector for vector indexing</span>
                   </label>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -998,14 +998,14 @@ export const KnowledgeManager: React.FC<KnowledgeManagerProps> = ({
                         htmlFor="pg-host"
                         className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
                       >
-                        Postgres Host (Docker service or IP)
+                        Host Postgres Address
                       </label>
                       <input
                         id="pg-host"
                         type="text"
                         value={pgHost}
                         onChange={(e) => setPgHost(e.target.value)}
-                        placeholder="arahint-postgres"
+                        placeholder="host.docker.internal or 127.0.0.1"
                         className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs font-mono"
                       />
                     </div>
@@ -1128,10 +1128,10 @@ export const KnowledgeManager: React.FC<KnowledgeManagerProps> = ({
                 <HardDrive className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
                 <div>
                   <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
-                    2. S3 Object Storage (Raw Document File Archive)
+                    2. Host S3 Object Storage (Raw Document File Archive)
                   </h2>
                   <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
-                    Stores original uploaded files in MinIO (included in Docker Compose on port 9000), AWS S3, or Cloudflare R2 so raw files never bloat your PostgreSQL database.
+                    Connects directly to your existing Host S3 service (<code className="font-mono">http://host.docker.internal:9000</code> or custom S3 URL) so raw uploaded files never bloat your PostgreSQL database.
                   </p>
                 </div>
               </div>
@@ -1165,7 +1165,7 @@ export const KnowledgeManager: React.FC<KnowledgeManagerProps> = ({
                         type="url"
                         value={s3Endpoint}
                         onChange={(e) => setS3Endpoint(e.target.value)}
-                        placeholder="http://arahint-s3:9000"
+                        placeholder="http://host.docker.internal:9000"
                         className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs font-mono"
                       />
                     </div>

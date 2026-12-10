@@ -15,55 +15,54 @@ export const DeploymentManager: React.FC = () => {
     }
   };
 
-  const dockerQuickStart = `# 1. Copy example settings
+  const dockerQuickStart = `# 1. Copy example settings and fill in your Host PostgreSQL & Host S3 credentials
 cp .env.example .env
 
-# 2. Build & launch Frontend (8120), Backend (3000), PostgreSQL pgvector (5432), and MinIO S3 (9000)
-docker compose up -d --build
+# 2. (Optional) Initialize pgvector extension & HNSW index on your existing Host PostgreSQL
+psql -h 127.0.0.1 -U arahint -d arahint -f deploy/init-pgvector.sql
 
-# 3. Verify all 4 containers are healthy
-docker compose ps`;
+# 3. Build & launch separated Frontend (8120) and Backend (3000) containers
+#    Backend connects directly to Host Postgres & Host S3 via host.docker.internal
+docker compose up -d --build`;
 
   const dockerComposePreview = `services:
-  arahint-postgres:
-    image: pgvector/pgvector:pg16
-    container_name: arahint-postgres
-    ports: ["5432:5432"]
-    environment:
-      - POSTGRES_DB=arahint
-      - POSTGRES_USER=arahint
-      - POSTGRES_PASSWORD=\${PG_PASSWORD:-arahint_pg_secret}
-    volumes:
-      - arahint_pgdata:/var/lib/postgresql/data
-      - ./deploy/init-pgvector.sql:/docker-entrypoint-initdb.d/01-init-pgvector.sql:ro
-
-  arahint-s3:
-    image: minio/minio:latest
-    container_name: arahint-s3
-    command: server /data --console-address ":9001"
-    ports: ["9000:9000", "9001:9001"]
-    environment:
-      - MINIO_ROOT_USER=\${S3_ACCESS_KEY_ID:-arahintadmin}
-      - MINIO_ROOT_PASSWORD=\${S3_SECRET_ACCESS_KEY:-arahintsecret123}
-    volumes:
-      - arahint_s3data:/data
-
   arahint-backend:
-    build: { context: ., dockerfile: Dockerfile.backend }
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
     container_name: arahint-backend
-    ports: ["3000:3000"]
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "3000:3000"
     environment:
+      - NODE_ENV=production
       - PORT=3000
       - API_ONLY=true
-      - PG_HOST=arahint-postgres
-      - PG_DATABASE=arahint
-      - S3_ENDPOINT=http://arahint-s3:9000
-      - S3_BUCKET=arahint-knowledge
+      # Connect to PostgreSQL (pgvector) already running on Host Server
+      - PG_HOST=\${PG_HOST:-host.docker.internal}
+      - PG_PORT=\${PG_PORT:-5432}
+      - PG_DATABASE=\${PG_DATABASE:-arahint}
+      - PG_USER=\${PG_USER:-arahint}
+      - PG_PASSWORD=\${PG_PASSWORD:-}
+      # Connect to S3 already running on Host Server
+      - S3_ENDPOINT=\${S3_ENDPOINT:-http://host.docker.internal:9000}
+      - S3_BUCKET=\${S3_BUCKET:-arahint-knowledge}
+      - S3_ACCESS_KEY_ID=\${S3_ACCESS_KEY_ID:-}
+      - S3_SECRET_ACCESS_KEY=\${S3_SECRET_ACCESS_KEY:-}
 
   arahint-frontend:
-    build: { context: ., dockerfile: Dockerfile.frontend }
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
     container_name: arahint-frontend
-    ports: ["8120:8120"]
+    restart: unless-stopped
+    depends_on:
+      arahint-backend:
+        condition: service_healthy
+    ports:
+      - "8120:8120"
     environment:
       - BACKEND_UPSTREAM=http://arahint-backend:3000`;
 
@@ -71,8 +70,8 @@ docker compose ps`;
 npm install
 npm run build
 
-# 2. Start unified server (Frontend + Backend together on port 8120)
-PORT=8120 NODE_ENV=production npx tsx server.ts
+# 2. Connect directly to Host PostgreSQL (127.0.0.1:5432) & Host S3 and start on port 8120
+PG_HOST=127.0.0.1 PORT=8120 NODE_ENV=production npx tsx server.ts
 
 # Or use the ready-made deployment script:
 ./deploy-host.sh --mode=unified --fe-port=8120`;
@@ -81,8 +80,8 @@ PORT=8120 NODE_ENV=production npx tsx server.ts
 npm install
 npm run build
 
-# 2. Start Backend API on port 3000 and Frontend Web Server on port 8120
-./deploy-host.sh --mode=separated --be-port=3000 --fe-port=8120`;
+# 2. Start Backend API on port 3000 (connected to Host PG & S3) and Frontend on port 8120
+PG_HOST=127.0.0.1 ./deploy-host.sh --mode=separated --be-port=3000 --fe-port=8120`;
 
   return (
     <div className="flex-1 overflow-y-auto bg-white dark:bg-zinc-950 p-6">
@@ -93,7 +92,7 @@ npm run build
               Server Setup &amp; Deployment
             </h1>
             <p className="text-sm text-slate-600 dark:text-zinc-400">
-              Deploy with separated Docker Compose containers (Frontend on port 8120, Backend on port 3000, PostgreSQL pgvector on 5432, and MinIO S3 on 9000) or run directly on your host server.
+              Run separated Frontend (port 8120) and Backend (port 3000) in Docker Compose while connecting directly to PostgreSQL (<code className="font-mono">pgvector</code>) and S3 already available on your host server.
             </p>
           </div>
 
@@ -108,7 +107,7 @@ npm run build
               }`}
             >
               <Layers className="w-3.5 h-3.5" />
-              <span>Docker Compose (FE 8120 + BE 3000 + PGVector + S3)</span>
+              <span>Docker Compose (FE 8120 + BE 3000 → Host PG &amp; S3)</span>
             </button>
             <button
               type="button"
@@ -125,10 +124,10 @@ npm run build
           </div>
         </div>
 
-        {/* 4-Service Summary Strip */}
+        {/* Architecture Summary Strip */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="rounded-xl border border-slate-200 dark:border-zinc-800 p-4 space-y-1">
-            <p className="text-xs text-slate-500 dark:text-zinc-400">Frontend Web UI</p>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">Docker Container 1 · Frontend</p>
             <p className="font-mono text-2xl font-semibold tabular-nums text-slate-950 dark:text-zinc-50">
               :8120
             </p>
@@ -137,7 +136,7 @@ npm run build
             </p>
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-zinc-800 p-4 space-y-1">
-            <p className="text-xs text-slate-500 dark:text-zinc-400">Backend Service</p>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">Docker Container 2 · Backend</p>
             <p className="font-mono text-2xl font-semibold tabular-nums text-slate-950 dark:text-zinc-50">
               :3000
             </p>
@@ -147,26 +146,26 @@ npm run build
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-zinc-800 p-4 space-y-1">
             <div className="flex items-center justify-between">
-              <p className="text-xs text-slate-500 dark:text-zinc-400">PostgreSQL + pgvector</p>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">Host Service · PostgreSQL</p>
               <Database className="w-3.5 h-3.5 text-blue-600" />
             </div>
-            <p className="font-mono text-2xl font-semibold tabular-nums text-slate-950 dark:text-zinc-50">
-              :5432
+            <p className="font-mono text-lg font-semibold tabular-nums text-slate-950 dark:text-zinc-50">
+              Host :5432
             </p>
             <p className="text-xs text-slate-500 dark:text-zinc-400">
-              768-dim HNSW vector &amp; GIN search (<code className="font-mono">pgvector:pg16</code>)
+              Existing host Postgres (<code className="font-mono">pgvector</code>) via <code className="font-mono">host.docker.internal</code>
             </p>
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-zinc-800 p-4 space-y-1">
             <div className="flex items-center justify-between">
-              <p className="text-xs text-slate-500 dark:text-zinc-400">MinIO S3 Storage</p>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">Host Service · S3 Storage</p>
               <HardDrive className="w-3.5 h-3.5 text-emerald-600" />
             </div>
-            <p className="font-mono text-2xl font-semibold tabular-nums text-slate-950 dark:text-zinc-50">
-              :9000
+            <p className="font-mono text-lg font-semibold tabular-nums text-slate-950 dark:text-zinc-50">
+              Host S3
             </p>
             <p className="text-xs text-slate-500 dark:text-zinc-400">
-              Raw document file archive bucket (<code className="font-mono">arahint-knowledge</code>)
+              Existing host S3 bucket (<code className="font-mono">arahint-knowledge</code>) via <code className="font-mono">host.docker.internal</code>
             </p>
           </div>
         </div>
@@ -177,10 +176,10 @@ npm run build
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                    1. Launch Complete Stack with Docker Compose
+                    1. Start Frontend (8120) &amp; Backend (3000) Connected to Host Postgres &amp; Host S3
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-zinc-400">
-                    Starts PostgreSQL 16 with <code className="font-mono">pgvector</code> (auto-creates HNSW &amp; GIN indexes), MinIO S3 (auto-creates <code className="font-mono">arahint-knowledge</code> bucket), Backend API (3000), and Frontend UI (8120).
+                    Uses <code className="font-mono">extra_hosts: [&quot;host.docker.internal:host-gateway&quot;]</code> so the backend container talks directly to PostgreSQL and S3 already running on your host server.
                   </p>
                 </div>
                 <button
@@ -205,10 +204,10 @@ npm run build
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                    2. Ready-to-Run docker-compose.yml (PostgreSQL pgvector + MinIO S3 + Backend + Frontend 8120)
+                    2. docker-compose.yml (2 Containers Only: Frontend 8120 + Backend 3000 → Host PG &amp; Host S3)
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-zinc-400">
-                    Included in the project root along with <code className="font-mono">deploy/init-pgvector.sql</code>, <code className="font-mono">Dockerfile.frontend</code>, and <code className="font-mono">Dockerfile.backend</code>.
+                    PostgreSQL and S3 are not duplicated inside Docker—they are consumed directly from your host environment.
                   </p>
                 </div>
                 <button

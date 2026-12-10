@@ -57,7 +57,7 @@ export function getEffectivePgVectorConfig(): StoredPgVectorConfig {
   const envConfigured = Boolean(config.postgres.host && config.postgres.password);
   return {
     enabled: envConfigured,
-    host: config.postgres.host || 'arahint-postgres',
+    host: config.postgres.host || 'host.docker.internal',
     port: config.postgres.port || 5432,
     database: config.postgres.database || 'arahint',
     user: config.postgres.user || 'arahint',
@@ -250,7 +250,7 @@ export async function syncAllLocalChunksToPgVector(): Promise<{
       ok: false,
       syncedChunks: 0,
       message:
-        'PostgreSQL pgvector is not reachable yet. Start Docker Compose (arahint-postgres) or verify host/credentials.',
+        'Host PostgreSQL pgvector is not reachable yet. Verify PG_HOST (e.g. host.docker.internal or 127.0.0.1) and credentials.',
     };
   }
 
@@ -469,7 +469,7 @@ export async function updatePgVectorSettings(
   const current = getEffectivePgVectorConfig();
   const next: StoredPgVectorConfig = {
     enabled: patch.enabled ?? current.enabled,
-    host: patch.host !== undefined ? patch.host.trim() || 'arahint-postgres' : current.host,
+    host: patch.host !== undefined ? patch.host.trim() || 'host.docker.internal' : current.host,
     port: patch.port !== undefined ? Number(patch.port) || 5432 : current.port,
     database:
       patch.database !== undefined ? patch.database.trim() || 'arahint' : current.database,
