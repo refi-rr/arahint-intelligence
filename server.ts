@@ -80,6 +80,18 @@ async function startHostServer() {
     next();
   });
 
+  // Normalize duplicate /api/api/* prefix (e.g. when VITE_API_BASE_URL=/api is set in .env)
+  app.use((req, _res, next) => {
+    while (
+      req.url === '/api/api' ||
+      req.url.startsWith('/api/api/') ||
+      req.url.startsWith('/api/api?')
+    ) {
+      req.url = req.url.slice(4);
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '4mb' }));
   app.use(observabilityMiddleware);
 

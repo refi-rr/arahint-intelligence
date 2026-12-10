@@ -54,11 +54,24 @@ export function getAuthToken(): string | null {
   return sessionToken;
 }
 
-const API_BASE_URL = String(import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+export function normalizeApiBaseUrl(rawBase: string): string {
+  return String(rawBase || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/api$/i, '');
+}
 
-export function resolveApiUrl(path: string): string {
-  if (!API_BASE_URL || /^https?:\/\//i.test(path)) return path;
-  return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+const API_BASE_URL = normalizeApiBaseUrl(String(import.meta.env.VITE_API_BASE_URL || ''));
+
+export function resolveApiUrl(path: string, baseUrl: string = API_BASE_URL): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const cleanBase = normalizeApiBaseUrl(baseUrl);
+  const cleanPath = (path.startsWith('/') ? path : `/${path}`).replace(
+    /^\/api\/api(\/|$|\?)/i,
+    '/api$1'
+  );
+  if (!cleanBase) return cleanPath;
+  return `${cleanBase}${cleanPath}`;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {

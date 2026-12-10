@@ -29,6 +29,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   useEffect(() => {
     setMode(needsSetup ? 'setup' : 'login');
+    if (!needsSetup) {
+      api
+        .getAuthStatus()
+        .then((status) => {
+          if (status.needsSetup) {
+            setMode('setup');
+          }
+        })
+        .catch(() => {});
+    }
   }, [needsSetup]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -68,7 +78,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setAuthToken(result.token);
       onAuthenticated(result.user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
+      const msg = err instanceof Error ? err.message : 'Authentication failed.';
+      if (msg.toLowerCase().includes('no admin account') || msg.toLowerCase().includes('initial admin')) {
+        setMode('setup');
+      }
+      setError(msg);
     } finally {
       setSubmitting(false);
     }

@@ -35,6 +35,14 @@ function timingSafeCompareString(a: string, b: string): boolean {
 }
 
 function handleSignIn(req: Request, res: Response): void {
+  if (countUsers() === 0) {
+    res.status(409).json({
+      error: 'Workspace has no admin account yet. Please complete Initial Admin Account setup first.',
+      needsSetup: true,
+    });
+    return;
+  }
+
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid login credentials.' });
