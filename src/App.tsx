@@ -37,6 +37,7 @@ export default function App() {
   const [bootLoading, setBootLoading] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [requiresBootstrapPasscode, setRequiresBootstrapPasscode] = useState(false);
+  const [authStatusError, setAuthStatusError] = useState<string | null>(null);
   const [user, setUser] = useState<PublicUser | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -105,16 +106,35 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    api
-      .getAuthStatus()
-      .then((status) => {
+  const refreshAuthStatus = useCallback(async () => {
+    setAuthStatusError(null);
+    try {
+      const status = await api.getAuthStatus();
+      setNeedsSetup(status.needsSetup);
+      setRequiresBootstrapPasscode(status.requiresBootstrapPasscode);
+    } catch (err) {
+      // Retry once briefly in case backend container is still warming up
+      await new Promise((r) => setTimeout(r, 1000));
+      try {
+        const status = await api.getAuthStatus();
         setNeedsSetup(status.needsSetup);
         setRequiresBootstrapPasscode(status.requiresBootstrapPasscode);
-      })
-      .catch(() => {})
-      .finally(() => setBootLoading(false));
+        setAuthStatusError(null);
+      } catch (retryErr) {
+        setAuthStatusError(
+          retryErr instanceof Error
+            ? retryErr.message
+            : err instanceof Error
+              ? err.message
+              : 'Unable to reach workspace server.'
+        );
+      }
+    }
   }, []);
+
+  useEffect(() => {
+    refreshAuthStatus().finally(() => setBootLoading(false));
+  }, [refreshAuthStatus]);
 
   useEffect(() => {
     const syncSidebarForViewport = () => {
@@ -146,13 +166,7 @@ export default function App() {
     setKillSwitch(null);
     setActiveChatId(null);
     setActiveSection('chat');
-    api
-      .getAuthStatus()
-      .then((s) => {
-        setNeedsSetup(s.needsSetup);
-        setRequiresBootstrapPasscode(s.requiresBootstrapPasscode);
-      })
-      .catch(() => {});
+    void refreshAuthStatus();
   };
 
   const handleSelectChat = async (chatId: string) => {
@@ -233,6 +247,8 @@ export default function App() {
         <AuthScreen
           needsSetup={needsSetup}
           requiresBootstrapPasscode={requiresBootstrapPasscode}
+          authStatusError={authStatusError}
+          onRetryAuthStatus={() => void refreshAuthStatus()}
           theme={theme}
           onToggleTheme={toggleTheme}
           onAuthenticated={(u) => void handleAuthenticated(u)}

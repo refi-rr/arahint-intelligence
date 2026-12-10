@@ -7,6 +7,8 @@ import { PWAInstallButton } from './PWAInstallButton';
 interface AuthScreenProps {
   needsSetup: boolean;
   requiresBootstrapPasscode: boolean;
+  authStatusError?: string | null;
+  onRetryAuthStatus?: () => void;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   onAuthenticated: (user: PublicUser) => void;
@@ -15,6 +17,8 @@ interface AuthScreenProps {
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   needsSetup,
   requiresBootstrapPasscode,
+  authStatusError,
+  onRetryAuthStatus,
   theme,
   onToggleTheme,
   onAuthenticated,
@@ -166,6 +170,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
 
               <form onSubmit={handleSubmit} className="mt-5 space-y-4" noValidate>
+                {authStatusError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-between gap-3"
+                  >
+                    <span>Server check failed: {authStatusError}</span>
+                    {onRetryAuthStatus && (
+                      <button
+                        type="button"
+                        onClick={onRetryAuthStatus}
+                        className="shrink-0 underline font-semibold cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {mode === 'setup' && (
                   <div>
                     <label
