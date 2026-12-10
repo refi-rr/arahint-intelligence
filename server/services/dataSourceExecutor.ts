@@ -9,6 +9,10 @@ import { runtimeMetrics } from '../lib/prometheusMetrics.ts';
 import { resolveSafeSqlitePath, validateReadOnlySql } from '../lib/readOnlySqlGuard.ts';
 import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
 import type { DataSourceRecord, DataSourceTableSchema } from '../types.ts';
+import {
+  executeReadOnlyClickHouse,
+  introspectExtendedDataSource,
+} from './multiStackExecutor.ts';
 
 export interface DataActorContext {
   userId?: string | null;
@@ -61,14 +65,26 @@ export async function executeReadOnlySqlOnSource(params: {
   const started = Date.now();
   const { source, rawSql, actor } = params;
 
-  if (source.kind === 'rest_api') {
+  if (source.kind === 'clickhouse') {
+    const ch = await executeReadOnlyClickHouse({ source, rawSql, actor });
+    return {
+      status: ch.status,
+      executedSql: ch.queryPreview,
+      rows: ch.rows,
+      rowCount: ch.rowCount,
+      durationMs: ch.durationMs,
+      error: ch.error,
+    };
+  }
+
+  if (source.kind !== 'sqlite' && source.kind !== 'postgres' && source.kind !== 'mysql') {
     return {
       status: 'error',
       executedSql: rawSql,
       rows: [],
       rowCount: 0,
       durationMs: Date.now() - started,
-      error: `"${source.name}" is a REST API connector, not a SQL database.`,
+      error: `"${source.name}" (${source.kind}) is not a SQL database connector.`,
     };
   }
 
@@ -481,6 +497,22 @@ export async function testAndIntrospectDataSource(
           res.status === 'ok'
             ? `Connected to read-only REST API (HTTP ${res.httpStatus}) in ${res.durationMs}ms.`
             : res.error || 'REST API connection test failed.',
+        durationMs: Date.now() - started,
+      };
+    }
+
+    if (source.kind !== 'sqlite' && source.kind !== 'postgres' && source.kind !== 'mysql') {
+      const ext = await introspectExtendedDataSource(source, actor);
+      updateDataSourceRecord(source.id, {
+        tables: ext.tables,
+        lastTestedAt: new Date().toISOString(),
+        lastStatus: ext.ok ? 'connected' : 'error',
+        lastError: ext.ok ? null : ext.message,
+      });
+      return {
+        ok: ext.ok,
+        tables: ext.tables,
+        message: ext.message,
         durationMs: Date.now() - started,
       };
     }

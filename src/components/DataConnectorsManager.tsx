@@ -19,10 +19,12 @@ import {
 import { api } from '../services/api';
 import type {
   DataSourceKind,
+  IntegrationPresetItem,
   PublicDataSourceRecord,
   PublicUser,
   SmartDataQueryResult,
 } from '../types';
+import { IntegrationCatalogPanel } from './IntegrationCatalogPanel';
 
 interface DataConnectorsManagerProps {
   user: PublicUser;
@@ -30,6 +32,7 @@ interface DataConnectorsManagerProps {
 
 const SAMPLE_QUESTIONS = [
   'ehh berapa revenue saya minggu ini?',
+  'Cek metrik Prometheus & total HTTP request server',
   'Ringkasan invoice yang belum lunas atau overdue',
   'Siapa top customer dengan MRR tertinggi?',
   'Cek tiket support yang urgent dan rata-rata SLA',
@@ -37,8 +40,9 @@ const SAMPLE_QUESTIONS = [
 
 export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ user }) => {
   const isAdmin = user.role === 'admin';
-  const [tab, setTab] = useState<'smart' | 'sources' | 'console'>('smart');
+  const [tab, setTab] = useState<'smart' | 'catalog' | 'sources' | 'console'>('smart');
   const [sources, setSources] = useState<PublicDataSourceRecord[]>([]);
+  const [presets, setPresets] = useState<IntegrationPresetItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -80,8 +84,12 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
     setLoading(true);
     setError(null);
     try {
-      const res = await api.listDataSources();
+      const [res, catRes] = await Promise.all([
+        api.listDataSources(),
+        api.listIntegrationCatalog().catch(() => ({ presets: [] as IntegrationPresetItem[] })),
+      ]);
       setSources(res.sources);
+      setPresets(catRes.presets);
       if (res.sources.length > 0 && !consoleSourceId) {
         setConsoleSourceId(res.sources[0].id);
       }
@@ -96,6 +104,23 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
     void loadSources();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const handleApplyPreset = (preset: IntegrationPresetItem) => {
+    setNewName(preset.name);
+    setNewKind(preset.kind);
+    setNewUri(preset.uriTemplate);
+    setNewDesc(preset.defaultDescription);
+    setNewTags(preset.defaultTags.join(', '));
+    setNewAuthHeaderName(preset.authHeaderName || 'Authorization');
+    setNewAuthHeaderValue('');
+    if (preset.defaultEndpoints && preset.defaultEndpoints.length > 0) {
+      setNewEndpointsRaw(
+        preset.defaultEndpoints.map((ep) => `${ep.path} | ${ep.description}`).join('\n')
+      );
+    }
+    setTab('sources');
+    setShowAddForm(true);
+  };
 
   const handleRunSmartQuery = async (customQ?: string) => {
     const q = (customQ ?? question).trim();
@@ -136,14 +161,22 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
         .map((t) => t.trim())
         .filter(Boolean);
 
+      const needsHttpAuth = [
+        'rest_api',
+        'clickhouse',
+        'elasticsearch',
+        'graphql',
+        'prometheus',
+      ].includes(newKind);
+
       const res = await api.createDataSource({
         name: newName.trim(),
         kind: newKind,
         description: newDesc.trim(),
         tags,
         connectionUri: newUri.trim(),
-        authHeaderName: newKind === 'rest_api' ? newAuthHeaderName.trim() : undefined,
-        authHeaderValue: newKind === 'rest_api' ? newAuthHeaderValue.trim() : undefined,
+        authHeaderName: needsHttpAuth ? newAuthHeaderName.trim() : undefined,
+        authHeaderValue: needsHttpAuth ? newAuthHeaderValue.trim() : undefined,
         endpoints,
         enabled: true,
       });
@@ -206,10 +239,21 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
     setRunningConsole(true);
     setError(null);
     try {
-      const payload =
-        selectedConsoleSource.kind === 'rest_api'
-          ? { endpointPath: consoleEndpoint }
-          : { sql: consoleSql };
+      const kind = selectedConsoleSource.kind;
+      let payload: Record<string, unknown> = { sql: consoleSql };
+      if (kind === 'rest_api') {
+        payload = { endpointPath: consoleEndpoint };
+      } else if (kind === 'prometheus') {
+        payload = { promql: consoleSql };
+      } else if (kind === 'redis') {
+        payload = { command: consoleSql };
+      } else if (kind === 'graphql' || kind === 'mongodb') {
+        payload = { query: consoleSql };
+      } else if (kind === 'elasticsearch') {
+        payload = { endpointPath: consoleEndpoint || '/_search', query: consoleSql };
+      } else if (kind === 's3_datalake') {
+        payload = { prefixOrKey: consoleEndpoint };
+      }
       const res = await api.runReadOnlySourceQuery(selectedConsoleSource.id, payload);
       setConsoleResult({
         httpStatus: res.httpStatus,
@@ -233,11 +277,11 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
               Data Connectors &amp; Intent Router
             </h1>
             <p className="text-sm text-slate-600 dark:text-zinc-400">
-              Connect PostgreSQL, MySQL, SQLite, or REST APIs in strict read-only mode. Arahint defines user intent and routes queries to the right sources automatically.
+              Connect PostgreSQL, MySQL, ClickHouse, SQLite, MongoDB, Redis, Elasticsearch, GraphQL, Prometheus, S3 Data Lake, or SaaS REST APIs in strict read-only mode.
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
             <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800">
               <button
                 type="button"
@@ -249,6 +293,17 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                 }`}
               >
                 Smart Intent Query
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('catalog')}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  tab === 'catalog'
+                    ? 'bg-white dark:bg-zinc-800 text-slate-950 dark:text-zinc-50 shadow-2xs'
+                    : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
+                }`}
+              >
+                Integration Catalog ({presets.length})
               </button>
               <button
                 type="button"
@@ -270,7 +325,7 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                     : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
                 }`}
               >
-                Read-Only SQL Console
+                Read-Only Console
               </button>
             </div>
             {isAdmin && (
@@ -490,7 +545,16 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
           </div>
         )}
 
-        {/* TAB 2: CONNECTED SOURCES */}
+        {/* TAB 2: N8N-STYLE INTEGRATION CATALOG */}
+        {tab === 'catalog' && (
+          <IntegrationCatalogPanel
+            presets={presets}
+            isAdmin={isAdmin}
+            onSelectPreset={handleApplyPreset}
+          />
+        )}
+
+        {/* TAB 3: CONNECTED SOURCES */}
         {tab === 'sources' && (
           <div className="space-y-5">
             {showAddForm && isAdmin && (
@@ -542,20 +606,29 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                       onChange={(e) => setNewKind(e.target.value as DataSourceKind)}
                       className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
                     >
-                      <option value="postgres">PostgreSQL (Read-Only Transaction)</option>
-                      <option value="mysql">MySQL / MariaDB (Read-Only Transaction)</option>
+                      <option value="postgres">PostgreSQL / Supabase / Neon (Read-Only TX)</option>
+                      <option value="mysql">MySQL / MariaDB / TiDB (Read-Only TX)</option>
+                      <option value="clickhouse">ClickHouse OLAP (HTTP readonly=1)</option>
                       <option value="sqlite">SQLite File (Host Read-Only Handle)</option>
-                      <option value="rest_api">External REST API (Read-Only GET)</option>
+                      <option value="mongodb">MongoDB / Atlas (Read-Only Find/Aggregate)</option>
+                      <option value="redis">Redis / Valkey / Upstash (Read-Only Allowlist)</option>
+                      <option value="prometheus">Prometheus / VictoriaMetrics (PromQL)</option>
+                      <option value="elasticsearch">Elasticsearch / OpenSearch (_search Only)</option>
+                      <option value="graphql">GraphQL API (Query-Only, Mutations Blocked)</option>
+                      <option value="s3_datalake">AWS S3 / MinIO / R2 Data Lake (Read-Only)</option>
+                      <option value="rest_api">External REST / SaaS API (Read-Only GET)</option>
                     </select>
                   </div>
 
                   <div className="md:col-span-2">
                     <label htmlFor="ds-uri" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
-                      {newKind === 'rest_api'
-                        ? 'Base URL (HTTPS)'
+                      {newKind === 'rest_api' || newKind === 'graphql' || newKind === 'prometheus' || newKind === 'elasticsearch' || newKind === 'clickhouse'
+                        ? 'Endpoint / Base URL (HTTPS)'
                         : newKind === 'sqlite'
                           ? 'SQLite File Path (inside DATA_DIR)'
-                          : 'Read-Only Connection URI'}
+                          : newKind === 's3_datalake'
+                            ? 'S3 Bucket URI (s3://bucket/prefix/)'
+                            : 'Read-Only Connection URI'}
                     </label>
                     <input
                       id="ds-uri"
@@ -568,9 +641,23 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                           ? 'postgresql://readonly_user:pass@db.company.internal:5432/analytics'
                           : newKind === 'mysql'
                             ? 'mysql://readonly_user:pass@db.company.internal:3306/erp'
-                            : newKind === 'sqlite'
-                              ? 'sample_business_analytics.sqlite'
-                              : 'https://api.erp.company.com/v1'
+                            : newKind === 'clickhouse'
+                              ? 'https://clickhouse.company.internal:8443/?database=analytics'
+                              : newKind === 'mongodb'
+                                ? 'mongodb://readonly:pass@mongo.company.internal:27017/app'
+                                : newKind === 'redis'
+                                  ? 'redis://:pass@redis.company.internal:6379/0'
+                                  : newKind === 'prometheus'
+                                    ? 'internal://arahint-prometheus or https://prometheus.company.internal'
+                                    : newKind === 'elasticsearch'
+                                      ? 'https://es.company.internal:9200'
+                                      : newKind === 'graphql'
+                                        ? 'https://api.linear.app/graphql'
+                                        : newKind === 's3_datalake'
+                                          ? 's3://analytics-exports/reports/'
+                                          : newKind === 'sqlite'
+                                            ? 'sample_business_analytics.sqlite'
+                                            : 'https://api.erp.company.com/v1'
                       }
                       className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs"
                     />
@@ -604,48 +691,49 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                     />
                   </div>
 
-                  {newKind === 'rest_api' && (
-                    <>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label htmlFor="ds-hdr-name" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
-                            Auth Header Name
-                          </label>
-                          <input
-                            id="ds-hdr-name"
-                            type="text"
-                            value={newAuthHeaderName}
-                            onChange={(e) => setNewAuthHeaderName(e.target.value)}
-                            className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs"
-                          />
-                        </div>
-                        <div>
-                          <label htmlFor="ds-hdr-val" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
-                            Secret Value (stored server-side)
-                          </label>
-                          <input
-                            id="ds-hdr-val"
-                            type="password"
-                            value={newAuthHeaderValue}
-                            onChange={(e) => setNewAuthHeaderValue(e.target.value)}
-                            placeholder="Bearer ..."
-                            className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs"
-                          />
-                        </div>
-                      </div>
-                      <div className="md:col-span-2">
-                        <label htmlFor="ds-eps" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
-                          Read-Only GET Endpoints (`path | description`, one per line)
+                  {['rest_api', 'clickhouse', 'elasticsearch', 'graphql', 'prometheus'].includes(newKind) && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label htmlFor="ds-hdr-name" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                          Auth Header Name
                         </label>
-                        <textarea
-                          id="ds-eps"
-                          rows={3}
-                          value={newEndpointsRaw}
-                          onChange={(e) => setNewEndpointsRaw(e.target.value)}
+                        <input
+                          id="ds-hdr-name"
+                          type="text"
+                          value={newAuthHeaderName}
+                          onChange={(e) => setNewAuthHeaderName(e.target.value)}
                           className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs"
                         />
                       </div>
-                    </>
+                      <div>
+                        <label htmlFor="ds-hdr-val" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                          Secret Value (stored server-side)
+                        </label>
+                        <input
+                          id="ds-hdr-val"
+                          type="password"
+                          value={newAuthHeaderValue}
+                          onChange={(e) => setNewAuthHeaderValue(e.target.value)}
+                          placeholder="Bearer ..."
+                          className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {newKind === 'rest_api' && (
+                    <div className="md:col-span-2">
+                      <label htmlFor="ds-eps" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                        Read-Only GET Endpoints (`path | description`, one per line)
+                      </label>
+                      <textarea
+                        id="ds-eps"
+                        rows={3}
+                        value={newEndpointsRaw}
+                        onChange={(e) => setNewEndpointsRaw(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
                   )}
                 </div>
 
@@ -827,8 +915,26 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                       setConsoleSourceId(nextId);
                       setConsoleResult(null);
                       const found = sources.find((s) => s.id === nextId);
-                      if (found?.kind === 'rest_api' && found.endpoints[0]) {
+                      if (!found) return;
+                      if (found.kind === 'rest_api' && found.endpoints[0]) {
                         setConsoleEndpoint(found.endpoints[0].path);
+                      } else if (found.kind === 'prometheus') {
+                        setConsoleSql('arahint_http_requests_total');
+                      } else if (found.kind === 'redis') {
+                        setConsoleSql('DBSIZE');
+                      } else if (found.kind === 'mongodb') {
+                        setConsoleSql('{"collection":"orders","operation":"find","filter":{},"limit":20}');
+                      } else if (found.kind === 'graphql') {
+                        setConsoleSql('query { __schema { queryType { name } } }');
+                      } else if (found.kind === 'elasticsearch') {
+                        setConsoleEndpoint('/_cat/indices?format=json');
+                        setConsoleSql('');
+                      } else if (found.kind === 's3_datalake') {
+                        setConsoleEndpoint('');
+                      } else {
+                        setConsoleSql(
+                          "SELECT order_date, customer_name, region, net_revenue_idr, status FROM sales_orders WHERE status != 'cancelled' ORDER BY order_date DESC LIMIT 20"
+                        );
                       }
                     }}
                     className="rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-1.5 text-xs font-medium"
@@ -842,17 +948,22 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                 </div>
 
                 <span className="text-xs text-slate-500 dark:text-zinc-400">
-                  INSERT / UPDATE / DELETE / DROP are automatically blocked &amp; recorded in Audit Trail
+                  All write/mutation operations are automatically blocked &amp; recorded in Audit Trail
                 </span>
               </div>
 
-              {selectedConsoleSource?.kind === 'rest_api' ? (
+              {selectedConsoleSource?.kind === 'rest_api' || selectedConsoleSource?.kind === 's3_datalake' ? (
                 <div className="flex gap-2">
                   <input
                     type="text"
                     value={consoleEndpoint}
                     onChange={(e) => setConsoleEndpoint(e.target.value)}
-                    aria-label="Read-only API endpoint path"
+                    placeholder={
+                      selectedConsoleSource.kind === 's3_datalake'
+                        ? 'Prefix or object key (e.g. reports/weekly.json)'
+                        : '/revenue-summary'
+                    }
+                    aria-label="Read-only endpoint or object key"
                     className="flex-1 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs"
                   />
                   <button
@@ -862,38 +973,115 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                     className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-xs font-medium whitespace-nowrap cursor-pointer"
                   >
                     <Play className="w-3.5 h-3.5" />
-                    <span>{runningConsole ? 'Calling...' : 'Run GET Request'}</span>
+                    <span>
+                      {runningConsole
+                        ? 'Running...'
+                        : selectedConsoleSource.kind === 's3_datalake'
+                          ? 'Read S3 Object'
+                          : 'Run GET Request'}
+                    </span>
                   </button>
                 </div>
               ) : (
                 <div className="space-y-3">
+                  {selectedConsoleSource?.kind === 'elasticsearch' && (
+                    <input
+                      type="text"
+                      value={consoleEndpoint}
+                      onChange={(e) => setConsoleEndpoint(e.target.value)}
+                      placeholder="/_search or /_cat/indices?format=json"
+                      aria-label="Elasticsearch read-only path"
+                      className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs"
+                    />
+                  )}
                   <textarea
                     rows={4}
                     value={consoleSql}
                     onChange={(e) => setConsoleSql(e.target.value)}
-                    aria-label="Read-only SQL query editor"
+                    aria-label="Read-only query editor"
                     className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 p-3 font-mono text-xs text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
                   />
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-3 text-xs">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConsoleSql(
-                            "SELECT region, COUNT(*) AS orders, SUM(net_revenue_idr) AS net_revenue_idr FROM sales_orders WHERE status != 'cancelled' AND date(order_date) >= date('now', '-6 days') GROUP BY region ORDER BY net_revenue_idr DESC"
-                          )
-                        }
-                        className="text-slate-600 dark:text-zinc-400 hover:text-blue-600 underline underline-offset-4 cursor-pointer"
-                      >
-                        Load Weekly Revenue SQL
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConsoleSql('DELETE FROM sales_orders')}
-                        className="text-red-600 dark:text-red-400 hover:underline underline-offset-4 cursor-pointer"
-                      >
-                        Test Read-Only Block (DELETE)
-                      </button>
+                    <div className="flex flex-wrap items-center gap-3 text-xs">
+                      {selectedConsoleSource?.kind === 'prometheus' ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setConsoleSql('arahint_http_requests_total')}
+                            className="text-slate-600 dark:text-zinc-400 hover:text-blue-600 underline underline-offset-4 cursor-pointer"
+                          >
+                            HTTP Requests
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConsoleSql('arahint_datasource_queries_total')}
+                            className="text-slate-600 dark:text-zinc-400 hover:text-blue-600 underline underline-offset-4 cursor-pointer"
+                          >
+                            Data Queries
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConsoleSql('arahint_process_uptime_seconds')}
+                            className="text-slate-600 dark:text-zinc-400 hover:text-blue-600 underline underline-offset-4 cursor-pointer"
+                          >
+                            Host Uptime
+                          </button>
+                        </>
+                      ) : selectedConsoleSource?.kind === 'redis' ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setConsoleSql('SCAN 0 COUNT 20')}
+                            className="text-slate-600 dark:text-zinc-400 hover:text-blue-600 underline underline-offset-4 cursor-pointer"
+                          >
+                            Load SCAN Keys
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConsoleSql('FLUSHALL')}
+                            className="text-red-600 dark:text-red-400 hover:underline underline-offset-4 cursor-pointer"
+                          >
+                            Test Block (FLUSHALL)
+                          </button>
+                        </>
+                      ) : selectedConsoleSource?.kind === 'graphql' ? (
+                        <button
+                          type="button"
+                          onClick={() => setConsoleSql('mutation { deleteOrder(id: "1") { ok } }')}
+                          className="text-red-600 dark:text-red-400 hover:underline underline-offset-4 cursor-pointer"
+                        >
+                          Test Block (mutation)
+                        </button>
+                      ) : selectedConsoleSource?.kind === 'mongodb' ? (
+                        <button
+                          type="button"
+                          onClick={() => setConsoleSql('{"collection":"orders","operation":"deleteMany"}')}
+                          className="text-red-600 dark:text-red-400 hover:underline underline-offset-4 cursor-pointer"
+                        >
+                          Test Block (deleteMany)
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConsoleSql(
+                                "SELECT region, COUNT(*) AS orders, SUM(net_revenue_idr) AS net_revenue_idr FROM sales_orders WHERE status != 'cancelled' AND date(order_date) >= date('now', '-6 days') GROUP BY region ORDER BY net_revenue_idr DESC"
+                              )
+                            }
+                            className="text-slate-600 dark:text-zinc-400 hover:text-blue-600 underline underline-offset-4 cursor-pointer"
+                          >
+                            Load Weekly Revenue SQL
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConsoleSql('DELETE FROM sales_orders')}
+                            className="text-red-600 dark:text-red-400 hover:underline underline-offset-4 cursor-pointer"
+                          >
+                            Test Read-Only Block (DELETE)
+                          </button>
+                        </>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -902,7 +1090,13 @@ export const DataConnectorsManager: React.FC<DataConnectorsManagerProps> = ({ us
                       className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-xs font-medium whitespace-nowrap cursor-pointer"
                     >
                       <Play className="w-3.5 h-3.5" />
-                      <span>{runningConsole ? 'Running...' : 'Run Read-Only SQL'}</span>
+                      <span>
+                        {runningConsole
+                          ? 'Running...'
+                          : selectedConsoleSource?.kind === 'prometheus'
+                            ? 'Run PromQL'
+                            : 'Run Read-Only Query'}
+                      </span>
                     </button>
                   </div>
                 </div>

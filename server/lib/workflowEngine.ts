@@ -51,6 +51,13 @@ export interface WorkflowRuntimeAdapters {
     headers: Record<string, string>;
     body?: unknown;
   }) => Promise<{ status: number; ok: boolean; headers: Record<string, string>; data: unknown }>;
+  runDataSourceQuery?: (input: {
+    mode: 'smart_intent' | 'source_query';
+    question?: string;
+    sourceId?: string;
+    query?: string;
+    endpointPath?: string;
+  }) => Promise<Record<string, unknown>>;
 }
 
 /**
@@ -737,6 +744,243 @@ export async function executeWorkflowGraph(params: {
             } finally {
               clearTimeout(timer);
             }
+          }
+          break;
+        }
+
+        case 'data_source_query': {
+          if (!params.adapters.runDataSourceQuery) {
+            throw new Error('Data Source Query adapter is not configured.');
+          }
+          const mode = node.config.mode === 'source_query' ? 'source_query' : 'smart_intent';
+          const question = String(
+            resolveTemplates(String(node.config.question || '{{$json.question}}'), ctx) ?? ''
+          ).trim();
+          const sourceId = String(node.config.sourceId || '').trim();
+          const query = String(resolveTemplates(String(node.config.query || ''), ctx) ?? '').trim();
+          const endpointPath = String(
+            resolveTemplates(String(node.config.endpointPath || ''), ctx) ?? ''
+          ).trim();
+          const dsRes = await params.adapters.runDataSourceQuery({
+            mode,
+            question,
+            sourceId,
+            query,
+            endpointPath,
+          });
+          outJson = { ...inputJson, ...dsRes };
+          break;
+        }
+
+        case 'telegram_send': {
+          const botToken = String(resolveTemplates(String(node.config.botToken || ''), ctx) ?? '').trim();
+          const chatId = String(resolveTemplates(String(node.config.chatId || ''), ctx) ?? '').trim();
+          const messageThreadId = String(node.config.messageThreadId || '').trim();
+          const text = String(resolveTemplates(String(node.config.messageTemplate || '{{$json.message}}'), ctx) ?? '');
+          const photoUrl = String(resolveTemplates(String(node.config.photoUrl || ''), ctx) ?? '').trim();
+          const parseMode = String(node.config.parseMode || 'Markdown');
+          const buttonText = String(node.config.buttonText || '').trim();
+          const buttonUrl = String(resolveTemplates(String(node.config.buttonUrl || ''), ctx) ?? '').trim();
+          const dryRun = node.config.dryRun === true || !botToken || !chatId;
+
+          const replyMarkup =
+            buttonText && buttonUrl && /^https?:\/\//i.test(buttonUrl)
+              ? { inline_keyboard: [[{ text: buttonText, url: buttonUrl }]] }
+              : undefined;
+
+          const isPhoto = Boolean(photoUrl && /^https?:\/\//i.test(photoUrl));
+          const apiMethod = isPhoto ? 'sendPhoto' : 'sendMessage';
+          const payload: Record<string, unknown> = {
+            chat_id: chatId || '@preview_group',
+            ...(messageThreadId ? { message_thread_id: Number(messageThreadId) } : {}),
+            parse_mode: parseMode,
+            ...(isPhoto ? { photo: photoUrl, caption: text.slice(0, 1024) } : { text: text.slice(0, 4096) }),
+            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+          };
+
+          if (dryRun) {
+            outJson = {
+              ...inputJson,
+              telegramDelivered: false,
+              telegramDryRun: true,
+              telegramMethod: apiMethod,
+              telegramPayload: payload,
+              telegramNote:
+                'Dry-run preview (provide Bot Token & Group/Chat ID such as -100... to dispatch live via Telegram Bot API).',
+            };
+          } else {
+            const tgUrl = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/${apiMethod}`;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 10000);
+            try {
+              const resp = await fetch(tgUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+                signal: controller.signal,
+              });
+              const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+              if (!resp.ok || data.ok === false) {
+                throw new Error(`Telegram API error (${resp.status}): ${String(data.description || 'Unknown error')}`);
+              }
+              outJson = {
+                ...inputJson,
+                telegramDelivered: true,
+                telegramDryRun: false,
+                telegramMethod: apiMethod,
+                telegramResponse: data,
+              };
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+          break;
+        }
+
+        case 'slack_notify': {
+          const webhookUrl = String(resolveTemplates(String(node.config.webhookUrl || ''), ctx) ?? '').trim();
+          const channel = String(node.config.channel || '#ops-alerts').trim();
+          const message = String(
+            resolveTemplates(String(node.config.messageTemplate || '{{$json.message}}'), ctx) ?? ''
+          );
+          const dryRun = node.config.dryRun === true || !webhookUrl;
+          const payload = { channel, text: message };
+
+          if (dryRun) {
+            outJson = {
+              ...inputJson,
+              slackDelivered: false,
+              slackDryRun: true,
+              slackPayload: payload,
+              slackNote: 'Dry-run preview (set a valid https://hooks.slack.com/... webhook URL to post live).',
+            };
+          } else {
+            const parsed = new URL(webhookUrl);
+            if (parsed.protocol !== 'https:' || !['hooks.slack.com', 'slack.com'].includes(parsed.hostname)) {
+              throw new Error('Slack node only permits https://hooks.slack.com or https://slack.com URLs.');
+            }
+            const resp = await fetch(parsed.toString(), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            outJson = {
+              ...inputJson,
+              slackDelivered: resp.ok,
+              slackDryRun: false,
+              slackStatus: resp.status,
+            };
+          }
+          break;
+        }
+
+        case 'discord_webhook': {
+          const webhookUrl = String(resolveTemplates(String(node.config.webhookUrl || ''), ctx) ?? '').trim();
+          const username = String(node.config.username || 'Arahint Intelligence');
+          const title = String(resolveTemplates(String(node.config.embedTitle || 'Arahint Alert'), ctx) ?? '');
+          const message = String(
+            resolveTemplates(String(node.config.messageTemplate || '{{$json.message}}'), ctx) ?? ''
+          );
+          const dryRun = node.config.dryRun === true || !webhookUrl;
+          const payload = {
+            username,
+            embeds: [{ title, description: message.slice(0, 4000), color: 2563_947 }],
+          };
+
+          if (dryRun) {
+            outJson = {
+              ...inputJson,
+              discordDelivered: false,
+              discordDryRun: true,
+              discordPayload: payload,
+              discordNote: 'Dry-run preview (set https://discord.com/api/webhooks/... to post live).',
+            };
+          } else {
+            const parsed = new URL(webhookUrl);
+            if (
+              parsed.protocol !== 'https:' ||
+              !['discord.com', 'discordapp.com'].includes(parsed.hostname) ||
+              !parsed.pathname.startsWith('/api/webhooks/')
+            ) {
+              throw new Error('Discord node only permits https://discord.com/api/webhooks/... URLs.');
+            }
+            const resp = await fetch(parsed.toString(), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            outJson = {
+              ...inputJson,
+              discordDelivered: resp.ok,
+              discordDryRun: false,
+              discordStatus: resp.status,
+            };
+          }
+          break;
+        }
+
+        case 's3_storage': {
+          if (!params.adapters.runDataSourceQuery) {
+            throw new Error('S3 Storage adapter is not configured.');
+          }
+          const sourceId = String(node.config.sourceId || '').trim();
+          const prefixOrKey = String(
+            resolveTemplates(String(node.config.prefixOrKey || ''), ctx) ?? ''
+          ).trim();
+          const res = await params.adapters.runDataSourceQuery({
+            mode: 'source_query',
+            sourceId,
+            endpointPath: prefixOrKey,
+          });
+          outJson = { ...inputJson, ...res };
+          break;
+        }
+
+        case 'github_jira_issue': {
+          const provider = String(node.config.provider || 'github');
+          const endpointUrl = String(resolveTemplates(String(node.config.endpointUrl || ''), ctx) ?? '').trim();
+          const authHeader = String(node.config.authToken || '').trim();
+          const title = String(resolveTemplates(String(node.config.issueTitle || '{{$json.headline}}'), ctx) ?? '');
+          const body = String(resolveTemplates(String(node.config.issueBody || '{{$json.message}}'), ctx) ?? '');
+          const dryRun = node.config.dryRun === true || !endpointUrl || !authHeader;
+
+          const payload =
+            provider === 'jira'
+              ? { fields: { summary: title, description: body } }
+              : { title, body };
+
+          if (dryRun) {
+            outJson = {
+              ...inputJson,
+              trackerDelivered: false,
+              trackerDryRun: true,
+              trackerProvider: provider,
+              trackerPayload: payload,
+              trackerNote: 'Dry-run preview (configure API URL and PAT/Bearer token to submit live).',
+            };
+          } else {
+            if (isBlockedPrivateUrl(endpointUrl)) {
+              throw new Error('Invalid issue tracker API URL.');
+            }
+            const resp = await fetch(endpointUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                Authorization: authHeader.startsWith('Bearer ') || authHeader.startsWith('Basic ')
+                  ? authHeader
+                  : `Bearer ${authHeader}`,
+              },
+              body: JSON.stringify(payload),
+            });
+            const data = await resp.json().catch(() => ({}));
+            outJson = {
+              ...inputJson,
+              trackerDelivered: resp.ok,
+              trackerDryRun: false,
+              trackerStatus: resp.status,
+              trackerResponse: data,
+            };
           }
           break;
         }

@@ -25,7 +25,7 @@ export function maskConnectionUri(kind: DataSourceKind, uri: string): string {
   if (kind === 'sqlite') {
     return path.basename(uri) || uri;
   }
-  if (uri.startsWith('internal://')) {
+  if (uri.startsWith('internal://') || kind === 's3_datalake') {
     return uri;
   }
   try {
@@ -347,6 +347,45 @@ export function ensureDataSourcesSchema(): void {
       JSON.stringify(sampleEndpoints),
       JSON.stringify([]),
       'GET /revenue-summary | GET /channel-breakdown | GET /receivables-health',
+      1,
+      now,
+      'connected',
+      null,
+      'system',
+      now,
+      now
+    );
+  }
+
+  // Ensure built-in live Prometheus observability connector exists (also upgrades existing DBs seamlessly)
+  const promExists = db
+    .prepare('SELECT id FROM data_sources WHERE id = ?')
+    .get('ds_arahint_prometheus') as { id: string } | undefined;
+  if (!promExists) {
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO data_sources (
+        id, name, kind, description, tags_json, connection_uri,
+        auth_header_name, auth_header_value, endpoints_json, tables_json,
+        schema_summary, enabled, last_tested_at, last_status, last_error,
+        created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      'ds_arahint_prometheus',
+      'Arahint Live Prometheus (Host SRE)',
+      'prometheus',
+      'Built-in read-only Prometheus PromQL connector exposing live HTTP latency, LLM tokens/cost, guardrail blocks, workflow runs, and host memory metrics.',
+      JSON.stringify(['prometheus', 'metrics', 'latency', 'uptime', 'tokens', 'sre', 'monitoring', 'cpu', 'memory']),
+      'internal://arahint-prometheus',
+      '',
+      '',
+      JSON.stringify([
+        { path: 'arahint_http_requests_total', description: 'Live HTTP API request counts grouped by route & status' },
+        { path: 'arahint_llm_tokens_total', description: 'Total LLM prompt & completion tokens consumed' },
+        { path: 'arahint_datasource_queries_total', description: 'Read-only data source query counts and blocked writes' },
+      ]),
+      JSON.stringify([]),
+      'PromQL: arahint_http_requests_total | arahint_llm_tokens_total | arahint_process_uptime_seconds | arahint_datasource_queries_total',
       1,
       now,
       'connected',

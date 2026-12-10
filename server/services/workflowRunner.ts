@@ -16,6 +16,7 @@ import {
   listTokenLimits,
   recordUsageLog,
 } from '../db/extensionsDb.ts';
+import { getDataSourceById, listDataSources } from '../db/dataSourcesDb.ts';
 import {
   listScheduledActiveWorkflows,
   recordWorkflowExecution,
@@ -42,6 +43,16 @@ import type {
   WorkflowExecutionRecord,
   WorkflowRecord,
 } from '../types.ts';
+import { runSmartDataQuery } from './dataIntentRouter.ts';
+import { executeReadOnlyApiOnSource, executeReadOnlySqlOnSource } from './dataSourceExecutor.ts';
+import {
+  executeReadOnlyElasticsearch,
+  executeReadOnlyGraphql,
+  executeReadOnlyMongo,
+  executeReadOnlyPrometheus,
+  executeReadOnlyRedis,
+  executeReadOnlyS3DataLake,
+} from './multiStackExecutor.ts';
 import { runProviderCompletion } from './providers.ts';
 
 function buildSkillsBlock(skills: SkillRecord[]): string {
@@ -120,6 +131,123 @@ export async function runHostWorkflow(params: {
 
     async runPythonCode({ code, data, trigger }) {
       return runIsolatedWorkflowPython({ code, data, trigger });
+    },
+
+    async runDataSourceQuery({ mode, question, sourceId, query, endpointPath }) {
+      const publicUser = {
+        id: actor.id,
+        name: actor.name,
+        email: actor.email,
+        role: actor.role,
+        tenantId: actor.tenantId,
+        allowedModelIds: actor.allowedModelIds,
+        createdAt: actor.createdAt,
+      };
+      const dsActor = {
+        userId: actor.id,
+        email: actor.email,
+        role: actor.role,
+        tenantId: actor.tenantId,
+      };
+
+      if (mode === 'smart_intent') {
+        const q = question || 'berapa revenue saya minggu ini?';
+        const res = await runSmartDataQuery({ question: q, user: publicUser });
+        const firstRows = res.executions.find((e) => e.status === 'ok' && e.rows.length > 0)?.rows || [];
+        return {
+          dataAnswer: res.answer,
+          dataIntent: res.intent.domain,
+          dataTimeframe: res.intent.timeframeLabel,
+          dataSourceCount: res.executions.length,
+          dataRows: firstRows.slice(0, 25),
+          dataSummaryMetric:
+            typeof firstRows[0]?.total_revenue === 'number'
+              ? firstRows[0].total_revenue
+              : firstRows.length,
+        };
+      }
+
+      const source =
+        (sourceId ? getDataSourceById(sourceId) : null) ||
+        listDataSources().find((s) => s.enabled);
+      if (!source) {
+        throw new Error('No enabled Data Source found for workflow query node.');
+      }
+
+      if (source.kind === 'rest_api') {
+        const out = await executeReadOnlyApiOnSource({
+          source,
+          endpointPath: endpointPath || source.endpoints[0]?.path || '',
+          actor: dsActor,
+        });
+        if (out.status !== 'ok') throw new Error(out.error || 'REST API query failed.');
+        return { dataSource: source.name, dataEngine: source.kind, dataPayload: out.data };
+      }
+      if (source.kind === 'prometheus') {
+        const out = await executeReadOnlyPrometheus({
+          source,
+          promql: query || 'arahint_http_requests_total',
+          actor: dsActor,
+        });
+        if (out.status !== 'ok') throw new Error(out.error || 'Prometheus query failed.');
+        return { dataSource: source.name, dataEngine: source.kind, dataRows: out.rows, dataRowCount: out.rowCount };
+      }
+      if (source.kind === 'graphql') {
+        const out = await executeReadOnlyGraphql({ source, query: query || '', actor: dsActor });
+        if (out.status !== 'ok') throw new Error(out.error || 'GraphQL query failed.');
+        return { dataSource: source.name, dataEngine: source.kind, dataRows: out.rows, dataRowCount: out.rowCount };
+      }
+      if (source.kind === 'redis') {
+        const out = await executeReadOnlyRedis({ source, rawCommand: query || 'DBSIZE', actor: dsActor });
+        if (out.status !== 'ok') throw new Error(out.error || 'Redis query failed.');
+        return { dataSource: source.name, dataEngine: source.kind, dataRows: out.rows, dataPayload: out.data };
+      }
+      if (source.kind === 'elasticsearch') {
+        const out = await executeReadOnlyElasticsearch({
+          source,
+          endpointPath: endpointPath || '/_cat/indices?format=json',
+          actor: dsActor,
+        });
+        if (out.status !== 'ok') throw new Error(out.error || 'Elasticsearch query failed.');
+        return { dataSource: source.name, dataEngine: source.kind, dataRows: out.rows, dataRowCount: out.rowCount };
+      }
+      if (source.kind === 'mongodb') {
+        const parsed = JSON.parse(query || '{}') as Record<string, unknown>;
+        const out = await executeReadOnlyMongo({
+          source,
+          payload: {
+            collection: String(parsed.collection || ''),
+            operation: parsed.operation ? String(parsed.operation) : 'find',
+            filter: parsed.filter as Record<string, unknown> | undefined,
+            pipeline: parsed.pipeline as Array<Record<string, unknown>> | undefined,
+          },
+          actor: dsActor,
+        });
+        if (out.status !== 'ok') throw new Error(out.error || 'MongoDB query failed.');
+        return { dataSource: source.name, dataEngine: source.kind, dataRows: out.rows, dataRowCount: out.rowCount };
+      }
+      if (source.kind === 's3_datalake') {
+        const out = await executeReadOnlyS3DataLake({
+          source,
+          prefixOrKey: endpointPath || query || '',
+          actor: dsActor,
+        });
+        if (out.status !== 'ok') throw new Error(out.error || 'S3 Data Lake read failed.');
+        return { dataSource: source.name, dataEngine: source.kind, dataRows: out.rows, dataRowCount: out.rowCount };
+      }
+
+      const sqlOut = await executeReadOnlySqlOnSource({
+        source,
+        rawSql: query || 'SELECT 1 AS ok',
+        actor: dsActor,
+      });
+      if (sqlOut.status !== 'ok') throw new Error(sqlOut.error || 'Read-only SQL query failed.');
+      return {
+        dataSource: source.name,
+        dataEngine: source.kind,
+        dataRows: sqlOut.rows,
+        dataRowCount: sqlOut.rowCount,
+      };
     },
 
     async runAiAgent({

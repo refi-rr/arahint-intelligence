@@ -1,6 +1,11 @@
 import type { WorkflowEdgeHandle, WorkflowNode, WorkflowNodeType } from '../types';
 
-export type NodeCategory = 'Triggers' | 'AI & Governance' | 'Flow Control' | 'Code & Actions';
+export type NodeCategory =
+  | 'Triggers'
+  | 'AI & Governance'
+  | 'Integrations'
+  | 'Flow Control'
+  | 'Code & Actions';
 
 export interface NodeCatalogEntry {
   type: WorkflowNodeType;
@@ -208,6 +213,97 @@ result = {
     }),
   },
   {
+    type: 'data_source_query',
+    label: 'Query Data Source',
+    shortDesc: 'Run Read-Only DB/PromQL/API or Smart Intent query',
+    category: 'Integrations',
+    accentText: 'text-emerald-600 dark:text-emerald-400',
+    outputHandles: [{ id: 'main', label: 'Out' }],
+    defaultConfig: () => ({
+      mode: 'smart_intent',
+      question: '{{$json.question}}',
+      sourceId: '',
+      query: '',
+      endpointPath: '',
+    }),
+  },
+  {
+    type: 'telegram_send',
+    label: 'Telegram Bot',
+    shortDesc: 'Send alert or chart photo to DM, Group (-100) or Topic',
+    category: 'Integrations',
+    accentText: 'text-sky-600 dark:text-sky-400',
+    outputHandles: [{ id: 'main', label: 'Out' }],
+    defaultConfig: () => ({
+      botToken: '',
+      chatId: '-1001234567890',
+      messageThreadId: '',
+      parseMode: 'Markdown',
+      messageTemplate: '{{$json.message}}',
+      photoUrl: '',
+      buttonText: 'Open Radar in Web',
+      buttonUrl: 'https://arahint.ai',
+      dryRun: true,
+    }),
+  },
+  {
+    type: 'slack_notify',
+    label: 'Slack Alert',
+    shortDesc: 'Dispatch operational alert to Slack Webhook',
+    category: 'Integrations',
+    accentText: 'text-sky-600 dark:text-sky-400',
+    outputHandles: [{ id: 'main', label: 'Out' }],
+    defaultConfig: () => ({
+      webhookUrl: '',
+      channel: '#ops-alerts',
+      messageTemplate: '{{$json.message}}',
+      dryRun: true,
+    }),
+  },
+  {
+    type: 'discord_webhook',
+    label: 'Discord Webhook',
+    shortDesc: 'Post rich embed notification to Discord channel',
+    category: 'Integrations',
+    accentText: 'text-sky-600 dark:text-sky-400',
+    outputHandles: [{ id: 'main', label: 'Out' }],
+    defaultConfig: () => ({
+      webhookUrl: '',
+      username: 'Arahint Intelligence',
+      embedTitle: 'Arahint Live Signal',
+      messageTemplate: '{{$json.message}}',
+      dryRun: true,
+    }),
+  },
+  {
+    type: 's3_storage',
+    label: 'S3 / MinIO Lake',
+    shortDesc: 'Read-only bucket list & JSON/CSV object preview',
+    category: 'Integrations',
+    accentText: 'text-emerald-600 dark:text-emerald-400',
+    outputHandles: [{ id: 'main', label: 'Out' }],
+    defaultConfig: () => ({
+      sourceId: '',
+      prefixOrKey: 'reports/',
+    }),
+  },
+  {
+    type: 'github_jira_issue',
+    label: 'GitHub / Jira Issue',
+    shortDesc: 'Create issue or incident ticket via API',
+    category: 'Integrations',
+    accentText: 'text-sky-600 dark:text-sky-400',
+    outputHandles: [{ id: 'main', label: 'Out' }],
+    defaultConfig: () => ({
+      provider: 'github',
+      endpointUrl: 'https://api.github.com/repos/org/repo/issues',
+      authToken: '',
+      issueTitle: '{{$json.headline}}',
+      issueBody: '{{$json.message}}',
+      dryRun: true,
+    }),
+  },
+  {
     type: 'respond_output',
     label: 'Respond JSON',
     shortDesc: 'Return final workflow & webhook payload',
@@ -223,6 +319,7 @@ result = {
 
 export const NODE_CATEGORIES: NodeCategory[] = [
   'Triggers',
+  'Integrations',
   'AI & Governance',
   'Flow Control',
   'Code & Actions',

@@ -255,6 +255,146 @@ result = {
       { id: 'ea3', source: 'a_agent', sourceHandle: 'main', target: 'a_resp' },
     ],
   },
+  {
+    id: 'tpl-revenue-digest-telegram',
+    name: 'Revenue Intelligence → Telegram Group Alert',
+    category: 'Multi-Stack Integrations',
+    description:
+      'Queries connected Read-Only SQL & ERP API via Smart Intent, formats an executive brief in Python 3, and dispatches to a Telegram Group/Channel (supports photo/chart + inline web link).',
+    scheduleMinutes: 1440,
+    nodes: [
+      {
+        id: 'rv_trig',
+        type: 'schedule_trigger',
+        label: 'Daily Revenue Schedule',
+        position: { x: 40, y: 150 },
+        config: {
+          intervalMinutes: 1440,
+          samplePayload: {
+            question: 'ehh berapa revenue saya minggu ini?',
+          },
+        },
+      },
+      {
+        id: 'rv_ds',
+        type: 'data_source_query',
+        label: 'Query Sales DB & ERP API',
+        position: { x: 320, y: 150 },
+        config: {
+          mode: 'smart_intent',
+          question: '{{$json.question}}',
+        },
+      },
+      {
+        id: 'rv_py',
+        type: 'python_code',
+        label: 'Format Executive Alert',
+        position: { x: 600, y: 150 },
+        config: {
+          pythonCode: `answer = str(data.get("dataAnswer", ""))
+metric = data.get("dataSummaryMetric", 0)
+result = {
+    "alertTitle": "Arahint Weekly Revenue Brief",
+    "telegramText": f"📊 *Arahint Weekly Revenue Brief*\\n\\n{answer}",
+    "metricValue": metric,
+}`,
+        },
+      },
+      {
+        id: 'rv_tg',
+        type: 'telegram_send',
+        label: 'Telegram Group & Chart',
+        position: { x: 880, y: 150 },
+        config: {
+          botToken: '',
+          chatId: '-1001234567890',
+          parseMode: 'Markdown',
+          messageTemplate: '{{$json.telegramText}}',
+          photoUrl: '',
+          buttonText: 'Open Arahint Dashboard',
+          buttonUrl: 'https://arahint.ai',
+          dryRun: true,
+        },
+      },
+      {
+        id: 'rv_out',
+        type: 'respond_output',
+        label: 'Respond Summary',
+        position: { x: 1160, y: 150 },
+        config: {
+          statusCode: 200,
+          responseJson:
+            '{"ok": true, "intent": "{{$json.dataIntent}}", "metric": "{{$json.metricValue}}", "telegramMethod": "{{$json.telegramMethod}}", "dryRun": "{{$json.telegramDryRun}}"}',
+        },
+      },
+    ],
+    edges: [
+      { id: 'erv1', source: 'rv_trig', sourceHandle: 'main', target: 'rv_ds' },
+      { id: 'erv2', source: 'rv_ds', sourceHandle: 'main', target: 'rv_py' },
+      { id: 'erv3', source: 'rv_py', sourceHandle: 'main', target: 'rv_tg' },
+      { id: 'erv4', source: 'rv_tg', sourceHandle: 'main', target: 'rv_out' },
+    ],
+  },
+  {
+    id: 'tpl-sre-prometheus-slack',
+    name: 'Prometheus SRE Monitor → Slack / Discord',
+    category: 'Multi-Stack Integrations',
+    description:
+      'Queries live Prometheus metrics (PromQL), evaluates system health, and pushes structured operational alerts to Slack or Discord.',
+    scheduleMinutes: 15,
+    nodes: [
+      {
+        id: 'sre_trig',
+        type: 'schedule_trigger',
+        label: '15m SRE Check',
+        position: { x: 40, y: 140 },
+        config: {
+          intervalMinutes: 15,
+          samplePayload: { promql: 'arahint_http_requests_total' },
+        },
+      },
+      {
+        id: 'sre_prom',
+        type: 'data_source_query',
+        label: 'Query Live Prometheus',
+        position: { x: 330, y: 140 },
+        config: {
+          mode: 'source_query',
+          sourceId: 'ds_arahint_prometheus',
+          query: '{{$json.promql}}',
+        },
+      },
+      {
+        id: 'sre_slack',
+        type: 'slack_notify',
+        label: 'Slack Ops Alert',
+        position: { x: 630, y: 140 },
+        config: {
+          webhookUrl: '',
+          channel: '#sre-alerts',
+          messageTemplate:
+            'Arahint Prometheus Snapshot ({{$json.dataSource}}): {{$json.dataRowCount}} active metric series checked.',
+          dryRun: true,
+        },
+      },
+      {
+        id: 'sre_out',
+        type: 'respond_output',
+        label: 'Return SRE Status',
+        position: { x: 920, y: 140 },
+        config: {
+          statusCode: 200,
+          responseJson:
+            '{"ok": true, "source": "{{$json.dataSource}}", "series": "{{$json.dataRowCount}}", "slackDryRun": "{{$json.slackDryRun}}"}',
+        },
+      },
+    ],
+    edges: [
+      { id: 'es1', source: 'sre_trig', sourceHandle: 'main', target: 'sre_prom' },
+      { id: 'es2', source: 'sre_prom', sourceHandle: 'main', target: 'sre_slack' },
+      { id: 'es3', source: 'sre_slack', sourceHandle: 'main', target: 'sre_out' },
+    ],
+  },
 ];
 
 function safeJson<T>(raw: unknown, fallback: T): T {

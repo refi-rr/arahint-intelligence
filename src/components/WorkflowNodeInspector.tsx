@@ -777,6 +777,400 @@ export const WorkflowNodeInspector: React.FC<WorkflowNodeInspectorProps> = ({
               </div>
             )}
 
+            {/* Node: Query Data Source (Read-Only) */}
+            {node.type === 'data_source_query' && (
+              <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-zinc-800">
+                <div>
+                  <label htmlFor="wf-ds-mode" className="block text-[11px] font-medium mb-1">
+                    Query Mode (Strict Read-Only)
+                  </label>
+                  <select
+                    id="wf-ds-mode"
+                    value={String(node.config.mode || 'smart_intent')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { mode: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="smart_intent">Smart Intent Router (Auto DB + API)</option>
+                    <option value="source_query">Direct Connector Query (SQL / PromQL / NoSQL / API)</option>
+                  </select>
+                </div>
+                {String(node.config.mode || 'smart_intent') === 'smart_intent' ? (
+                  <div>
+                    <label htmlFor="wf-ds-q" className="block text-[11px] font-medium mb-1">
+                      Business Question Expression
+                    </label>
+                    <input
+                      id="wf-ds-q"
+                      type="text"
+                      value={String(node.config.question || '{{$json.question}}')}
+                      onChange={(e) => onUpdateNodeConfig(node.id, { question: e.target.value })}
+                      className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <div>
+                      <label htmlFor="wf-ds-id" className="block text-[11px] font-medium mb-1">
+                        Data Source ID (empty = first enabled)
+                      </label>
+                      <input
+                        id="wf-ds-id"
+                        type="text"
+                        value={String(node.config.sourceId || '')}
+                        onChange={(e) => onUpdateNodeConfig(node.id, { sourceId: e.target.value })}
+                        placeholder="ds_arahint_prometheus or ds_sample_sales_db"
+                        className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="wf-ds-sql" className="block text-[11px] font-medium mb-1">
+                        Read-Only Query / PromQL / Command
+                      </label>
+                      <textarea
+                        id="wf-ds-sql"
+                        rows={4}
+                        value={String(node.config.query || '')}
+                        onChange={(e) => onUpdateNodeConfig(node.id, { query: e.target.value })}
+                        placeholder="SELECT ... or arahint_http_requests_total"
+                        className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2 font-mono text-[11px]"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Node: Telegram Bot (Group + Chart Photo Support) */}
+            {node.type === 'telegram_send' && (
+              <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-zinc-800">
+                <div className="rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50/70 dark:bg-sky-950/30 p-2.5 text-[11px] text-sky-900 dark:text-sky-200 leading-relaxed">
+                  Group tip: Use negative Group/Supergroup ID (e.g. <code>-100...</code>), disable Privacy Mode via <code>@BotFather → /setprivacy → Disable</code> (or promote Bot as Group Admin). Add a Chart Image URL below to send photo + caption via <code>sendPhoto</code>.
+                </div>
+                <div>
+                  <label htmlFor="wf-tg-token" className="block text-[11px] font-medium mb-1">
+                    Bot Token (leave blank for Dry-Run preview)
+                  </label>
+                  <input
+                    id="wf-tg-token"
+                    type="password"
+                    value={String(node.config.botToken || '')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { botToken: e.target.value })}
+                    placeholder="123456:ABC-DEF..."
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="wf-tg-chat" className="block text-[11px] font-medium mb-1">
+                      Chat / Group ID
+                    </label>
+                    <input
+                      id="wf-tg-chat"
+                      type="text"
+                      value={String(node.config.chatId || '')}
+                      onChange={(e) => onUpdateNodeConfig(node.id, { chatId: e.target.value })}
+                      placeholder="-1001234567890"
+                      className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="wf-tg-thread" className="block text-[11px] font-medium mb-1">
+                      Topic Thread ID
+                    </label>
+                    <input
+                      id="wf-tg-thread"
+                      type="text"
+                      value={String(node.config.messageThreadId || '')}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(node.id, { messageThreadId: e.target.value })
+                      }
+                      placeholder="Optional"
+                      className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="wf-tg-photo" className="block text-[11px] font-medium mb-1">
+                    Chart / Image URL (optional → uses sendPhoto)
+                  </label>
+                  <input
+                    id="wf-tg-photo"
+                    type="text"
+                    value={String(node.config.photoUrl || '')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { photoUrl: e.target.value })}
+                    placeholder="https://.../chart-1h.png or {{$json.chartUrl}}"
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="wf-tg-msg" className="block text-[11px] font-medium mb-1">
+                    Message / Caption Template
+                  </label>
+                  <textarea
+                    id="wf-tg-msg"
+                    rows={4}
+                    value={String(node.config.messageTemplate || '')}
+                    onChange={(e) =>
+                      onUpdateNodeConfig(node.id, { messageTemplate: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2 font-mono text-[11px]"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="wf-tg-btntxt" className="block text-[11px] font-medium mb-1">
+                      Button Label
+                    </label>
+                    <input
+                      id="wf-tg-btntxt"
+                      type="text"
+                      value={String(node.config.buttonText || '')}
+                      onChange={(e) => onUpdateNodeConfig(node.id, { buttonText: e.target.value })}
+                      className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1.5 text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="wf-tg-btnurl" className="block text-[11px] font-medium mb-1">
+                      Button URL
+                    </label>
+                    <input
+                      id="wf-tg-btnurl"
+                      type="text"
+                      value={String(node.config.buttonUrl || '')}
+                      onChange={(e) => onUpdateNodeConfig(node.id, { buttonUrl: e.target.value })}
+                      className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={node.config.dryRun === true}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { dryRun: e.target.checked })}
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Dry-run preview (skip live network call)</span>
+                </label>
+              </div>
+            )}
+
+            {/* Node: Slack Alert */}
+            {node.type === 'slack_notify' && (
+              <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-zinc-800">
+                <div>
+                  <label htmlFor="wf-sl-url" className="block text-[11px] font-medium mb-1">
+                    Slack Incoming Webhook URL
+                  </label>
+                  <input
+                    id="wf-sl-url"
+                    type="password"
+                    value={String(node.config.webhookUrl || '')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { webhookUrl: e.target.value })}
+                    placeholder="https://hooks.slack.com/services/..."
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="wf-sl-ch" className="block text-[11px] font-medium mb-1">
+                    Channel Label
+                  </label>
+                  <input
+                    id="wf-sl-ch"
+                    type="text"
+                    value={String(node.config.channel || '#ops-alerts')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { channel: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="wf-sl-msg" className="block text-[11px] font-medium mb-1">
+                    Message Template
+                  </label>
+                  <textarea
+                    id="wf-sl-msg"
+                    rows={4}
+                    value={String(node.config.messageTemplate || '')}
+                    onChange={(e) =>
+                      onUpdateNodeConfig(node.id, { messageTemplate: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2 font-mono text-[11px]"
+                  />
+                </div>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={node.config.dryRun === true}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { dryRun: e.target.checked })}
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Dry-run preview</span>
+                </label>
+              </div>
+            )}
+
+            {/* Node: Discord Webhook */}
+            {node.type === 'discord_webhook' && (
+              <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-zinc-800">
+                <div>
+                  <label htmlFor="wf-dc-url" className="block text-[11px] font-medium mb-1">
+                    Discord Webhook URL
+                  </label>
+                  <input
+                    id="wf-dc-url"
+                    type="password"
+                    value={String(node.config.webhookUrl || '')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { webhookUrl: e.target.value })}
+                    placeholder="https://discord.com/api/webhooks/..."
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="wf-dc-title" className="block text-[11px] font-medium mb-1">
+                    Embed Title
+                  </label>
+                  <input
+                    id="wf-dc-title"
+                    type="text"
+                    value={String(node.config.embedTitle || 'Arahint Live Signal')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { embedTitle: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="wf-dc-msg" className="block text-[11px] font-medium mb-1">
+                    Description Template
+                  </label>
+                  <textarea
+                    id="wf-dc-msg"
+                    rows={4}
+                    value={String(node.config.messageTemplate || '')}
+                    onChange={(e) =>
+                      onUpdateNodeConfig(node.id, { messageTemplate: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2 font-mono text-[11px]"
+                  />
+                </div>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={node.config.dryRun === true}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { dryRun: e.target.checked })}
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Dry-run preview</span>
+                </label>
+              </div>
+            )}
+
+            {/* Node: S3 / MinIO Data Lake */}
+            {node.type === 's3_storage' && (
+              <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-zinc-800">
+                <div>
+                  <label htmlFor="wf-s3-id" className="block text-[11px] font-medium mb-1">
+                    S3 Data Lake Connector ID
+                  </label>
+                  <input
+                    id="wf-s3-id"
+                    type="text"
+                    value={String(node.config.sourceId || '')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { sourceId: e.target.value })}
+                    placeholder="ds_..."
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="wf-s3-prefix" className="block text-[11px] font-medium mb-1">
+                    Object Key or Prefix (Read-Only)
+                  </label>
+                  <input
+                    id="wf-s3-prefix"
+                    type="text"
+                    value={String(node.config.prefixOrKey || '')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { prefixOrKey: e.target.value })}
+                    placeholder="reports/weekly.json"
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Node: GitHub / Jira Issue */}
+            {node.type === 'github_jira_issue' && (
+              <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-zinc-800">
+                <div>
+                  <label htmlFor="wf-gh-prov" className="block text-[11px] font-medium mb-1">
+                    Tracker Provider
+                  </label>
+                  <select
+                    id="wf-gh-prov"
+                    value={String(node.config.provider || 'github')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { provider: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="github">GitHub Issues API</option>
+                    <option value="jira">Jira Cloud REST API</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="wf-gh-url" className="block text-[11px] font-medium mb-1">
+                    API Endpoint URL
+                  </label>
+                  <input
+                    id="wf-gh-url"
+                    type="text"
+                    value={String(node.config.endpointUrl || '')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { endpointUrl: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="wf-gh-tok" className="block text-[11px] font-medium mb-1">
+                    PAT / Bearer Token
+                  </label>
+                  <input
+                    id="wf-gh-tok"
+                    type="password"
+                    value={String(node.config.authToken || '')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { authToken: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="wf-gh-title" className="block text-[11px] font-medium mb-1">
+                    Issue Title
+                  </label>
+                  <input
+                    id="wf-gh-title"
+                    type="text"
+                    value={String(node.config.issueTitle || '')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { issueTitle: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="wf-gh-body" className="block text-[11px] font-medium mb-1">
+                    Issue Body
+                  </label>
+                  <textarea
+                    id="wf-gh-body"
+                    rows={3}
+                    value={String(node.config.issueBody || '')}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { issueBody: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2 font-mono text-[11px]"
+                  />
+                </div>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={node.config.dryRun === true}
+                    onChange={(e) => onUpdateNodeConfig(node.id, { dryRun: e.target.checked })}
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Dry-run preview</span>
+                </label>
+              </div>
+            )}
+
             {/* Node: Respond JSON */}
             {node.type === 'respond_output' && (
               <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-zinc-800">

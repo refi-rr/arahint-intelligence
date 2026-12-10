@@ -12,6 +12,7 @@ import {
   executeReadOnlySqlOnSource,
   type DataActorContext,
 } from './dataSourceExecutor.ts';
+import { executeReadOnlyPrometheus } from './multiStackExecutor.ts';
 
 export interface SmartDataQueryExecution {
   sourceId: string;
@@ -135,6 +136,16 @@ function synthesizeExecutiveAnswer(
         continue;
       }
 
+      if (run.kind === 'prometheus') {
+        const totalSum = run.rows.reduce((acc, r) => acc + (Number(r.value) || 0), 0);
+        parts.push(
+          intent.language === 'id'
+            ? `Metrik live dari **${run.sourceName}** (\`${run.endpointPath || 'PromQL'}\`): ditemukan **${run.rowCount} seri aktif** (akumulasi nilai: **${totalSum.toLocaleString('id-ID')}**).`
+            : `Live metrics from **${run.sourceName}** (\`${run.endpointPath || 'PromQL'}\`): **${run.rowCount} active series** (aggregate value: **${totalSum.toLocaleString('en-US')}**).`
+        );
+        continue;
+      }
+
       parts.push(
         intent.language === 'id'
           ? `Query read-only pada **${run.sourceName}** mengembalikan **${run.rowCount} baris** data.`
@@ -218,6 +229,25 @@ export async function runSmartDataQuery(params: {
           : res.data && typeof res.data === 'object'
             ? [res.data as Record<string, unknown>]
             : [],
+        rawData: res.data,
+        error: res.error,
+      });
+    } else if (step.kind === 'prometheus' && step.promql) {
+      const res = await executeReadOnlyPrometheus({
+        source,
+        promql: step.promql,
+        actor,
+      });
+      executions.push({
+        sourceId: source.id,
+        sourceName: source.name,
+        kind: source.kind,
+        rationale: step.rationale,
+        endpointPath: step.promql,
+        status: res.status,
+        durationMs: res.durationMs,
+        rowCount: res.rowCount,
+        rows: res.rows,
         rawData: res.data,
         error: res.error,
       });

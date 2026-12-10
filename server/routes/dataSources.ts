@@ -10,6 +10,7 @@ import {
   toPublicDataSource,
   updateDataSourceRecord,
 } from '../db/dataSourcesDb.ts';
+import { INTEGRATION_PRESETS } from '../lib/connectorGuards.ts';
 import { resolveSafeSqlitePath } from '../lib/readOnlySqlGuard.ts';
 import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
 import { requireAdmin, requireAuth } from '../middleware/auth.ts';
@@ -19,6 +20,15 @@ import {
   executeReadOnlySqlOnSource,
   testAndIntrospectDataSource,
 } from '../services/dataSourceExecutor.ts';
+import {
+  executeReadOnlyElasticsearch,
+  executeReadOnlyGraphql,
+  executeReadOnlyMongo,
+  executeReadOnlyPrometheus,
+  executeReadOnlyRedis,
+  executeReadOnlyS3DataLake,
+} from '../services/multiStackExecutor.ts';
+import type { DataSourceKind } from '../types.ts';
 
 export const dataSourcesRouter = Router();
 
@@ -29,7 +39,19 @@ const endpointDefSchema = z.object({
 
 const createDataSourceSchema = z.object({
   name: z.string().trim().min(2).max(100),
-  kind: z.enum(['sqlite', 'postgres', 'mysql', 'rest_api']),
+  kind: z.enum([
+    'sqlite',
+    'postgres',
+    'mysql',
+    'clickhouse',
+    'mongodb',
+    'redis',
+    'elasticsearch',
+    'graphql',
+    'prometheus',
+    's3_datalake',
+    'rest_api',
+  ]),
   description: z.string().trim().max(600).default(''),
   tags: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
   connectionUri: z.string().trim().min(1).max(1000),
@@ -50,7 +72,7 @@ const updateDataSourceSchema = z.object({
   enabled: z.boolean().optional(),
 });
 
-function validateConnectorUri(kind: 'sqlite' | 'postgres' | 'mysql' | 'rest_api', uri: string): string | null {
+function validateConnectorUri(kind: DataSourceKind, uri: string): string | null {
   if (kind === 'sqlite') {
     const check = resolveSafeSqlitePath({
       rawPath: uri,
@@ -60,26 +82,47 @@ function validateConnectorUri(kind: 'sqlite' | 'postgres' | 'mysql' | 'rest_api'
     return check.ok ? null : check.error || 'Invalid SQLite file path.';
   }
   if (kind === 'postgres') {
-    if (!/^postgres(?:ql)?:\/\//i.test(uri)) {
-      return 'PostgreSQL connection string must start with postgresql:// or postgres://';
-    }
-    return null;
+    return /^postgres(?:ql)?:\/\//i.test(uri)
+      ? null
+      : 'PostgreSQL connection string must start with postgresql:// or postgres://';
   }
   if (kind === 'mysql') {
-    if (!/^mysql2?:\/\//i.test(uri)) {
-      return 'MySQL connection string must start with mysql://';
-    }
+    return /^mysql2?:\/\//i.test(uri) ? null : 'MySQL connection string must start with mysql://';
+  }
+  if (kind === 'mongodb') {
+    return /^mongodb(?:\+srv)?:\/\//i.test(uri)
+      ? null
+      : 'MongoDB URI must start with mongodb:// or mongodb+srv://';
+  }
+  if (kind === 'redis') {
+    return /^rediss?:\/\//i.test(uri)
+      ? null
+      : 'Redis URI must start with redis:// or rediss://';
+  }
+  if (kind === 's3_datalake') {
+    return /^s3:\/\/[a-zA-Z0-9._-]+/i.test(uri)
+      ? null
+      : 'S3 Data Lake URI must start with s3://<bucket-name>/...';
+  }
+  if (kind === 'prometheus' && uri === 'internal://arahint-prometheus') {
     return null;
   }
-  // rest_api
-  if (uri === 'internal://demo-erp') return null;
+  if (kind === 'rest_api' && uri === 'internal://demo-erp') {
+    return null;
+  }
+  // HTTP-based connectors: rest_api, clickhouse, elasticsearch, graphql, prometheus
   try {
     validateSafeExternalUrl(uri, { requireHttps: false });
     return null;
   } catch (err) {
-    return err instanceof Error ? err.message : 'Invalid REST API base URL.';
+    return err instanceof Error ? err.message : 'Invalid external endpoint URL.';
   }
 }
+
+// Curated n8n-style Multi-Stack Integration Catalog
+dataSourcesRouter.get('/catalog', requireAuth(), (_req: Request, res: Response) => {
+  res.json({ presets: INTEGRATION_PRESETS });
+});
 
 // List all configured read-only data sources (credentials strictly masked)
 dataSourcesRouter.get('/', requireAuth(), (_req: Request, res: Response) => {
@@ -223,7 +266,84 @@ dataSourcesRouter.post('/:id/query', requireAuth(), async (req: Request, res: Re
     return;
   }
 
-  const sql = String(req.body?.sql || '').trim();
+  if (source.kind === 'prometheus') {
+    const promql = String(req.body?.promql || req.body?.query || req.body?.sql || 'arahint_http_requests_total');
+    const out = await executeReadOnlyPrometheus({ source, promql, actor });
+    res.status(out.status === 'ok' ? 200 : 400).json(out);
+    return;
+  }
+
+  if (source.kind === 'graphql') {
+    const query = String(req.body?.query || req.body?.sql || '');
+    const variables =
+      req.body?.variables && typeof req.body.variables === 'object'
+        ? (req.body.variables as Record<string, unknown>)
+        : undefined;
+    const out = await executeReadOnlyGraphql({ source, query, variables, actor });
+    res.status(out.status === 'blocked_write' ? 403 : out.status === 'ok' ? 200 : 400).json(out);
+    return;
+  }
+
+  if (source.kind === 'mongodb') {
+    let payload: Record<string, unknown> = {};
+    if (typeof req.body?.query === 'string' && req.body.query.trim()) {
+      try {
+        payload = JSON.parse(req.body.query) as Record<string, unknown>;
+      } catch {
+        res.status(400).json({ status: 'error', error: 'MongoDB query must be valid JSON (e.g. {"collection":"orders","operation":"find","filter":{}}).' });
+        return;
+      }
+    } else if (req.body && typeof req.body === 'object') {
+      payload = req.body as Record<string, unknown>;
+    }
+    const out = await executeReadOnlyMongo({
+      source,
+      payload: {
+        collection: String(payload.collection || ''),
+        operation: payload.operation ? String(payload.operation) : 'find',
+        filter: payload.filter as Record<string, unknown> | undefined,
+        pipeline: payload.pipeline as Array<Record<string, unknown>> | undefined,
+        limit: payload.limit ? Number(payload.limit) : undefined,
+      },
+      actor,
+    });
+    res.status(out.status === 'blocked_write' ? 403 : out.status === 'ok' ? 200 : 400).json(out);
+    return;
+  }
+
+  if (source.kind === 'redis') {
+    const rawCommand = String(req.body?.command || req.body?.query || req.body?.sql || '');
+    const out = await executeReadOnlyRedis({ source, rawCommand, actor });
+    res.status(out.status === 'blocked_write' ? 403 : out.status === 'ok' ? 200 : 400).json(out);
+    return;
+  }
+
+  if (source.kind === 'elasticsearch') {
+    const endpointPath = String(req.body?.endpointPath || '/_search');
+    let bodyObj: Record<string, unknown> | undefined = undefined;
+    if (typeof req.body?.query === 'string' && req.body.query.trim()) {
+      try {
+        bodyObj = JSON.parse(req.body.query) as Record<string, unknown>;
+      } catch {
+        res.status(400).json({ status: 'error', error: 'Elasticsearch query DSL must be valid JSON.' });
+        return;
+      }
+    } else if (req.body?.body && typeof req.body.body === 'object') {
+      bodyObj = req.body.body as Record<string, unknown>;
+    }
+    const out = await executeReadOnlyElasticsearch({ source, endpointPath, body: bodyObj, actor });
+    res.status(out.status === 'blocked_write' ? 403 : out.status === 'ok' ? 200 : 400).json(out);
+    return;
+  }
+
+  if (source.kind === 's3_datalake') {
+    const prefixOrKey = String(req.body?.prefixOrKey || req.body?.endpointPath || req.body?.query || '');
+    const out = await executeReadOnlyS3DataLake({ source, prefixOrKey, actor });
+    res.status(out.status === 'ok' ? 200 : 400).json(out);
+    return;
+  }
+
+  const sql = String(req.body?.sql || req.body?.query || '').trim();
   const out = await executeReadOnlySqlOnSource({ source, rawSql: sql, actor });
   if (out.status === 'blocked_write') {
     res.status(403).json(out);

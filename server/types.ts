@@ -335,6 +335,12 @@ export type WorkflowNodeType =
   | 'set_fields'
   | 'python_code'
   | 'http_request'
+  | 'data_source_query'
+  | 'telegram_send'
+  | 'slack_notify'
+  | 'discord_webhook'
+  | 's3_storage'
+  | 'github_jira_issue'
   | 'respond_output';
 
 export type WorkflowEdgeHandle =
@@ -445,7 +451,18 @@ export interface AuditLogRecord {
   metadata: Record<string, unknown>;
 }
 
-export type DataSourceKind = 'sqlite' | 'postgres' | 'mysql' | 'rest_api';
+export type DataSourceKind =
+  | 'sqlite'
+  | 'postgres'
+  | 'mysql'
+  | 'clickhouse'
+  | 'mongodb'
+  | 'redis'
+  | 'elasticsearch'
+  | 'graphql'
+  | 'prometheus'
+  | 's3_datalake'
+  | 'rest_api';
 
 export interface DataSourceEndpointDef {
   path: string;

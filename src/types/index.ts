@@ -401,6 +401,12 @@ export type WorkflowNodeType =
   | 'set_fields'
   | 'python_code'
   | 'http_request'
+  | 'data_source_query'
+  | 'telegram_send'
+  | 'slack_notify'
+  | 'discord_webhook'
+  | 's3_storage'
+  | 'github_jira_issue'
   | 'respond_output';
 
 export type WorkflowEdgeHandle =
@@ -549,7 +555,36 @@ export interface PrometheusSummaryPayload {
   prometheusText: string;
 }
 
-export type DataSourceKind = 'sqlite' | 'postgres' | 'mysql' | 'rest_api';
+export type DataSourceKind =
+  | 'sqlite'
+  | 'postgres'
+  | 'mysql'
+  | 'clickhouse'
+  | 'mongodb'
+  | 'redis'
+  | 'elasticsearch'
+  | 'graphql'
+  | 'prometheus'
+  | 's3_datalake'
+  | 'rest_api';
+
+export interface IntegrationPresetItem {
+  id: string;
+  name: string;
+  category:
+    | 'Databases'
+    | 'NoSQL & Cache'
+    | 'Search & Observability'
+    | 'Cloud & Data Lake'
+    | 'SaaS & APIs';
+  kind: DataSourceKind;
+  shortDesc: string;
+  uriTemplate: string;
+  authHeaderName: string;
+  defaultTags: string[];
+  defaultDescription: string;
+  defaultEndpoints?: Array<{ path: string; description: string }>;
+}
 
 export interface DataSourceEndpointDef {
   path: string;

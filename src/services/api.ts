@@ -9,6 +9,7 @@ import type {
   DocumentChunkView,
   FunctionRecord,
   GuardrailRule,
+  IntegrationPresetItem,
   KillSwitchState,
   KnowledgeCollection,
   KnowledgeDocument,
@@ -995,7 +996,10 @@ export const api = {
     return resp.text();
   },
 
-  // Read-Only Data Connectors (SQLite / PostgreSQL / MySQL / REST API) & Smart Intent Router
+  // Read-Only Multi-Stack Data Connectors & n8n-Style Integration Catalog
+  listIntegrationCatalog: () =>
+    request<{ presets: IntegrationPresetItem[] }>('/api/datasources/catalog'),
+
   listDataSources: () => request<{ sources: PublicDataSourceRecord[] }>('/api/datasources'),
 
   createDataSource: (payload: {
@@ -1049,7 +1053,15 @@ export const api = {
 
   runReadOnlySourceQuery: async (
     id: string,
-    payload: { sql?: string; endpointPath?: string; queryParams?: Record<string, string> }
+    payload: {
+      sql?: string;
+      query?: string;
+      promql?: string;
+      command?: string;
+      prefixOrKey?: string;
+      endpointPath?: string;
+      queryParams?: Record<string, string>;
+    }
   ) => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;

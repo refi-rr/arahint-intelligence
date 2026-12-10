@@ -11,6 +11,7 @@ export type DataIntentDomain =
   | 'customers'
   | 'support_tickets'
   | 'inventory'
+  | 'observability'
   | 'general_analytics';
 
 export type DataTimeframe =
@@ -32,10 +33,23 @@ export interface DataIntentClassification {
   reasoning: string;
 }
 
+export type AnyDataSourceKind =
+  | 'sqlite'
+  | 'postgres'
+  | 'mysql'
+  | 'clickhouse'
+  | 'mongodb'
+  | 'redis'
+  | 'elasticsearch'
+  | 'graphql'
+  | 'prometheus'
+  | 's3_datalake'
+  | 'rest_api';
+
 export interface DataSourceCatalogEntry {
   id: string;
   name: string;
-  kind: 'sqlite' | 'postgres' | 'mysql' | 'rest_api';
+  kind: AnyDataSourceKind;
   description: string;
   tags: string[];
   schemaSummary: string;
@@ -53,11 +67,12 @@ export interface RankedDataSourceMatch {
 export interface PlannedSourceStep {
   sourceId: string;
   sourceName: string;
-  kind: 'sqlite' | 'postgres' | 'mysql' | 'rest_api';
+  kind: AnyDataSourceKind;
   rationale: string;
   sql?: string;
   endpointPath?: string;
   queryParams?: Record<string, string>;
+  promql?: string;
 }
 
 const DOMAIN_PATTERNS: Array<{ domain: DataIntentDomain; patterns: RegExp[]; keywords: string[] }> = [
@@ -92,6 +107,13 @@ const DOMAIN_PATTERNS: Array<{ domain: DataIntentDomain; patterns: RegExp[]; key
     domain: 'inventory',
     patterns: [/\b(stock|stok|inventory|gudang|warehouse|produk|sku)\b/i],
     keywords: ['inventory', 'stock', 'product_category'],
+  },
+  {
+    domain: 'observability',
+    patterns: [
+      /\b(prometheus|promql|metrics|metrik|latency|latensi|uptime|memory|memori|cpu|http request|error rate|token usage|monitoring|sre)\b/i,
+    ],
+    keywords: ['prometheus', 'metrics', 'observability', 'monitoring', 'sre'],
   },
 ];
 
@@ -222,6 +244,10 @@ export function rankDataSourcesForIntent(
       score += 6;
       matchedSignals.push('schema:support_tickets');
     }
+    if (intent.domain === 'observability' && source.kind === 'prometheus') {
+      score += 10;
+      matchedSignals.push('prometheus:live_metrics');
+    }
     if (source.kind === 'rest_api' && source.endpoints.some((e) => haystack.includes(intent.domain.split('_')[0]))) {
       score += 4;
       matchedSignals.push('api:endpoint_match');
@@ -235,8 +261,27 @@ export function rankDataSourcesForIntent(
     .sort((a, b) => b.score - a.score);
 }
 
-function getDateFilterSql(kind: 'sqlite' | 'postgres' | 'mysql', column: string, timeframe: DataTimeframe): string {
+function getDateFilterSql(
+  kind: 'sqlite' | 'postgres' | 'mysql' | 'clickhouse',
+  column: string,
+  timeframe: DataTimeframe
+): string {
   if (timeframe === 'all_time') return '1=1';
+
+  if (kind === 'clickhouse') {
+    switch (timeframe) {
+      case 'today':
+        return `toDate(${column}) >= today()`;
+      case 'this_week':
+        return `toDate(${column}) >= today() - 6`;
+      case 'last_week':
+        return `toDate(${column}) >= today() - 13 AND toDate(${column}) < today() - 6`;
+      case 'this_month':
+        return `toStartOfMonth(toDate(${column})) = toStartOfMonth(today())`;
+      case 'last_30_days':
+        return `toDate(${column}) >= today() - 30`;
+    }
+  }
 
   if (kind === 'sqlite') {
     switch (timeframe) {
@@ -320,7 +365,35 @@ export function buildReadOnlyQueryPlan(
       continue;
     }
 
-    // Relational DB source (SQLite / Postgres / MySQL)
+    if (src.kind === 'prometheus') {
+      const promql =
+        intent.keywords.some((k) => /http|request|status|error/.test(k))
+          ? 'arahint_http_requests_total'
+          : intent.keywords.some((k) => /token|llm|cost/.test(k))
+            ? 'arahint_llm_tokens_total'
+            : intent.keywords.some((k) => /memory|memori|cpu|uptime/.test(k))
+              ? 'arahint_process_uptime_seconds'
+              : 'arahint_http_requests_total';
+      steps.push({
+        sourceId: src.id,
+        sourceName: src.name,
+        kind: 'prometheus',
+        rationale: `Query live Prometheus metrics (${promql}) for ${intent.domain}.`,
+        promql,
+      });
+      continue;
+    }
+
+    if (
+      src.kind !== 'sqlite' &&
+      src.kind !== 'postgres' &&
+      src.kind !== 'mysql' &&
+      src.kind !== 'clickhouse'
+    ) {
+      continue;
+    }
+
+    // Relational / OLAP DB source (SQLite / Postgres / MySQL / ClickHouse)
     const tableMap = new Map(src.tables.map((t) => [t.name.toLowerCase(), t]));
     const salesTable =
       tableMap.get('sales_orders') ||
