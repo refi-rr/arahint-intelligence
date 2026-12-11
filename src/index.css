@@ -8,6 +8,10 @@
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 
+  html, body {
+    overscroll-behavior-y: none;
+  }
+
   body {
     font-family: var(--font-sans);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
@@ -20,6 +24,12 @@
   code, pre, .font-mono {
     font-family: var(--font-mono);
   }
+}
+
+.app-viewport-shell {
+  height: 100vh;
+  height: 100dvh;
+  height: var(--app-viewport-height, 100dvh);
 }
 
 .tabular-nums {

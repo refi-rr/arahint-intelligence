@@ -4,6 +4,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { ConnectionsManager } from './components/ConnectionsManager';
 import { DataConnectorsManager } from './components/DataConnectorsManager';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExtensionsManager } from './components/ExtensionsManager';
 import { GovernanceManager } from './components/GovernanceManager';
 import { KnowledgeManager } from './components/KnowledgeManager';
@@ -173,9 +174,26 @@ export default function App() {
         setSidebarOpen(false);
       }
     };
+    const syncAppViewportHeight = () => {
+      const vv = window.visualViewport;
+      const nextHeight = vv ? Math.round(vv.height) : window.innerHeight;
+      if (nextHeight > 200) {
+        document.documentElement.style.setProperty('--app-viewport-height', `${nextHeight}px`);
+      }
+      if (vv && window.scrollY > 0) {
+        window.scrollTo(0, 0);
+      }
+    };
     syncSidebarForViewport();
+    syncAppViewportHeight();
     window.addEventListener('resize', syncSidebarForViewport);
-    return () => window.removeEventListener('resize', syncSidebarForViewport);
+    window.addEventListener('resize', syncAppViewportHeight);
+    window.visualViewport?.addEventListener('resize', syncAppViewportHeight);
+    return () => {
+      window.removeEventListener('resize', syncSidebarForViewport);
+      window.removeEventListener('resize', syncAppViewportHeight);
+      window.visualViewport?.removeEventListener('resize', syncAppViewportHeight);
+    };
   }, []);
 
   useEffect(() => {
@@ -331,27 +349,28 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen flex overflow-hidden bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">
-      <Sidebar
-        open={sidebarOpen}
-        onCloseMobile={() => {
-          if (window.innerWidth < 1024) setSidebarOpen(false);
-        }}
-        user={user}
-        activeSection={activeSection}
-        onSelectSection={setActiveSection}
-        chats={chats}
-        activeChatId={activeChatId}
-        runningChatIds={runningChatIds}
-        onSelectChat={(id) => void handleSelectChat(id)}
-        onNewChat={() => void handleNewChat()}
-        onRenameChat={handleRenameChat}
-        onTogglePinChat={handleTogglePinChat}
-        onDeleteChat={handleDeleteChat}
-        onSignOut={handleSignOut}
-      />
+    <ErrorBoundary title="Workspace rendering error">
+      <div className="app-viewport-shell flex overflow-hidden bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">
+        <Sidebar
+          open={sidebarOpen}
+          onCloseMobile={() => {
+            if (window.innerWidth < 1024) setSidebarOpen(false);
+          }}
+          user={user}
+          activeSection={activeSection}
+          onSelectSection={setActiveSection}
+          chats={chats}
+          activeChatId={activeChatId}
+          runningChatIds={runningChatIds}
+          onSelectChat={(id) => void handleSelectChat(id)}
+          onNewChat={() => void handleNewChat()}
+          onRenameChat={handleRenameChat}
+          onTogglePinChat={handleTogglePinChat}
+          onDeleteChat={handleDeleteChat}
+          onSignOut={handleSignOut}
+        />
 
-      <div className="flex-1 flex flex-col min-w-0">
+        <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* Global Kill Switch Emergency Banner */}
         {killSwitch?.globalEnabled && (
           <div
@@ -419,32 +438,34 @@ export default function App() {
 
         <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
           {activeSection === 'chat' && (
-            <ChatWorkspace
-              chat={activeChat}
-              messages={messages}
-              activeJob={activeChatJob}
-              failedJob={failedChatJob}
-              accessibleModels={accessibleModels}
-              actionFunctions={functions.filter((f) => f.enabled && f.type === 'action' && f.isGlobal)}
-              onChatUpdated={(updated) =>
-                setChats((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
-              }
-              onMessagesChange={setMessages}
-              onCreateChatFirst={handleNewChat}
-              onRunningJobChange={(chatId, running, job) => {
-                setRunningChatIds((prev) =>
-                  running
-                    ? prev.includes(chatId)
-                      ? prev
-                      : [...prev, chatId]
-                    : prev.filter((id) => id !== chatId)
-                );
-                if (activeChatId === chatId) {
-                  setActiveChatJob(running ? job || null : null);
-                  if (running) setFailedChatJob(null);
+            <ErrorBoundary title="Chat view encountered an error" resetKey={activeChatId}>
+              <ChatWorkspace
+                chat={activeChat}
+                messages={messages}
+                activeJob={activeChatJob}
+                failedJob={failedChatJob}
+                accessibleModels={accessibleModels}
+                actionFunctions={functions.filter((f) => f.enabled && f.type === 'action' && f.isGlobal)}
+                onChatUpdated={(updated) =>
+                  setChats((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
                 }
-              }}
-            />
+                onMessagesChange={setMessages}
+                onCreateChatFirst={handleNewChat}
+                onRunningJobChange={(chatId, running, job) => {
+                  setRunningChatIds((prev) =>
+                    running
+                      ? prev.includes(chatId)
+                        ? prev
+                        : [...prev, chatId]
+                      : prev.filter((id) => id !== chatId)
+                  );
+                  if (activeChatId === chatId) {
+                    setActiveChatJob(running ? job || null : null);
+                    if (running) setFailedChatJob(null);
+                  }
+                }}
+              />
+            </ErrorBoundary>
           )}
 
           {activeSection === 'workflows' && (
@@ -550,6 +571,7 @@ export default function App() {
       </div>
 
       <OfflineIndicator />
-    </div>
+      </div>
+    </ErrorBoundary>
   );
 }

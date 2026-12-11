@@ -207,11 +207,15 @@ function extractVisualsFromValue(
 }
 
 export function extractToolVisualOutputs(result: unknown, toolName?: string): ToolVisualOutput[] {
-  const fallbackTitle = humanizeToolName(toolName);
-  const seen = new Set<string>();
-  const out: ToolVisualOutput[] = [];
-  extractVisualsFromValue(result, fallbackTitle, seen, out, 0);
-  return out;
+  try {
+    const fallbackTitle = humanizeToolName(toolName);
+    const seen = new Set<string>();
+    const out: ToolVisualOutput[] = [];
+    extractVisualsFromValue(result, fallbackTitle, seen, out, 0);
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 const BASE_FULL_DOC_STYLE_TAG = `<style data-arahint-chart-frame>
@@ -250,8 +254,8 @@ export function buildSandboxedChartDocument(rawHtml: string, title = 'Interactiv
 
   if (isFullDocument) {
     let doc = trimmed;
-    if (/<head[\s>][^>]*>/i.test(doc)) {
-      doc = doc.replace(/<head([\s>][^>]*)>/i, `<head$1>\n${BASE_FULL_DOC_STYLE_TAG}`);
+    if (/<head(\s[^>]*)?>/i.test(doc)) {
+      doc = doc.replace(/<head(\s[^>]*)?>/i, (match) => `${match}\n${BASE_FULL_DOC_STYLE_TAG}`);
     } else if (/<body[\s>]/i.test(doc)) {
       doc = doc.replace(/<body([\s>])/i, `<head>${BASE_FULL_DOC_STYLE_TAG}</head><body$1`);
     } else {
@@ -300,39 +304,43 @@ function summarizeStringIfVisual(value: string): string {
 }
 
 export function summarizeToolResultForJson(result: unknown, depth = 0): unknown {
-  if (result === null || result === undefined || depth > 3) return result;
-  if (typeof result === 'string') {
-    return summarizeStringIfVisual(result);
-  }
-  if (Array.isArray(result)) {
-    return result.map((item) => summarizeToolResultForJson(item, depth + 1));
-  }
-  if (typeof result !== 'object') return result;
-
-  const obj = result as Record<string, unknown>;
-  const copy: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(obj)) {
-    if (
-      (key === 'html' || key === 'chart_html' || key === 'figure_html' || key === 'embed_html' || key === 'svg') &&
-      typeof val === 'string' &&
-      val.length > 240
-    ) {
-      copy[key] = `[Interactive HTML chart rendered inline — ${val.length.toLocaleString()} chars]`;
-    } else if ((key === '_embeds' || key === 'embeds') && Array.isArray(val)) {
-      copy[key] = val.map((item, idx) =>
-        typeof item === 'string' && item.length > 240
-          ? `[Embedded visual #${idx + 1} rendered inline — ${item.length.toLocaleString()} chars]`
-          : item
-      );
-    } else if (
-      (key === 'image' || key === 'image_data_url' || key === 'chart_image' || key === 'image_base64' || key === 'png_base64') &&
-      typeof val === 'string' &&
-      val.length > 240
-    ) {
-      copy[key] = `[Image rendered inline — ${val.length.toLocaleString()} chars]`;
-    } else {
-      copy[key] = summarizeToolResultForJson(val, depth + 1);
+  try {
+    if (result === null || result === undefined || depth > 3) return result;
+    if (typeof result === 'string') {
+      return summarizeStringIfVisual(result);
     }
+    if (Array.isArray(result)) {
+      return result.map((item) => summarizeToolResultForJson(item, depth + 1));
+    }
+    if (typeof result !== 'object') return result;
+
+    const obj = result as Record<string, unknown>;
+    const copy: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(obj)) {
+      if (
+        (key === 'html' || key === 'chart_html' || key === 'figure_html' || key === 'embed_html' || key === 'svg') &&
+        typeof val === 'string' &&
+        val.length > 240
+      ) {
+        copy[key] = `[Interactive HTML chart rendered inline — ${val.length.toLocaleString()} chars]`;
+      } else if ((key === '_embeds' || key === 'embeds') && Array.isArray(val)) {
+        copy[key] = val.map((item, idx) =>
+          typeof item === 'string' && item.length > 240
+            ? `[Embedded visual #${idx + 1} rendered inline — ${item.length.toLocaleString()} chars]`
+            : item
+        );
+      } else if (
+        (key === 'image' || key === 'image_data_url' || key === 'chart_image' || key === 'image_base64' || key === 'png_base64') &&
+        typeof val === 'string' &&
+        val.length > 240
+      ) {
+        copy[key] = `[Image rendered inline — ${val.length.toLocaleString()} chars]`;
+      } else {
+        copy[key] = summarizeToolResultForJson(val, depth + 1);
+      }
+    }
+    return copy;
+  } catch {
+    return '[Tool output unavailable for preview]';
   }
-  return copy;
 }

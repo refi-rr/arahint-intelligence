@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -14,13 +14,13 @@ import {
   Lock,
   Paperclip,
   Play,
-  Send,
   SlidersHorizontal,
   Square,
   Wrench,
   X,
 } from 'lucide-react';
 import { api, type ChatStreamHandlers } from '../services/api';
+import { ChatComposer } from './ChatComposer';
 import { ToolVisualEmbed } from './ToolVisualEmbed';
 import { extractToolVisualOutputs, summarizeToolResultForJson } from '../utils/toolRichOutput';
 import type {
@@ -50,9 +50,18 @@ interface ChatWorkspaceProps {
 }
 
 function formatAttachmentBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch {
+    return String(value ?? '');
+  }
 }
 
 const STARTER_PROMPTS = [
@@ -75,17 +84,16 @@ const STARTER_PROMPTS = [
 
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   chat,
-  messages,
+  messages = [],
   activeJob = null,
   failedJob = null,
-  accessibleModels,
-  actionFunctions,
+  accessibleModels = [],
+  actionFunctions = [],
   onChatUpdated,
   onMessagesChange,
   onCreateChatFirst,
   onRunningJobChange,
 }) => {
-  const [input, setInput] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [uploadingAttachments, setUploadingAttachments] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -130,7 +138,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   >({});
 
   const bottomRef = useRef<HTMLDivElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const activeChatIdRef = useRef<string | null>(chat?.id || null);
   const prevChatIdRef = useRef<string | null>(chat?.id || null);
@@ -164,13 +171,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     return accessibleModels[0] || null;
   }, [chat, accessibleModels]);
 
-  const activeCollectionIds = selectedModelEntry?.isProfile
-    ? selectedModelEntry.knowledgeIds
-    : [];
-  const activeToolIds = selectedModelEntry?.isProfile ? selectedModelEntry.toolIds : [];
-  const activeSkillIds = selectedModelEntry?.isProfile
-    ? selectedModelEntry.skillIds || []
-    : [];
+  const activeCollectionIds =
+    selectedModelEntry?.isProfile && Array.isArray(selectedModelEntry.knowledgeIds)
+      ? selectedModelEntry.knowledgeIds
+      : [];
+  const activeToolIds =
+    selectedModelEntry?.isProfile && Array.isArray(selectedModelEntry.toolIds)
+      ? selectedModelEntry.toolIds
+      : [];
+  const activeSkillIds =
+    selectedModelEntry?.isProfile && Array.isArray(selectedModelEntry.skillIds)
+      ? selectedModelEntry.skillIds
+      : [];
   const activeModelParams = chat?.modelParams || selectedModelEntry?.modelParams || {};
 
   const activeParamCount = useMemo(() => {
@@ -614,9 +626,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       setError(err instanceof Error ? err.message : 'Unable to upload attachment(s).');
     } finally {
       setUploadingAttachments(false);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
-      }
     }
   };
 
@@ -648,21 +657,23 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     }
   };
 
-  const sendMessage = async (overridePrompt?: string) => {
-    const text = (overridePrompt ?? input).trim();
-    const attachmentsToSend = overridePrompt ? [] : pendingAttachments;
+  const sendMessage = (
+    promptText: string,
+    options?: { isStarter?: boolean }
+  ): boolean => {
+    const text = promptText.trim();
+    const attachmentsToSend = options?.isStarter ? [] : pendingAttachments;
     if (
       (!text && attachmentsToSend.length === 0) ||
       streaming ||
       uploadingAttachments ||
       accessibleModels.length === 0
     ) {
-      return;
+      return false;
     }
 
     setError(null);
-    if (!overridePrompt) {
-      setInput('');
+    if (!options?.isStarter) {
       setPendingAttachments([]);
     }
     setStreaming(true);
@@ -672,55 +683,76 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     setStreamingCitations([]);
     setStreamingTools([]);
 
-    try {
-      const targetChat = chat || (await onCreateChatFirst());
-      activeChatIdRef.current = targetChat.id;
-      activeStreamingChatIdRef.current = targetChat.id;
-      activeAttachedJobRef.current = null;
-      const activeModel = selectedModelEntry?.id || targetChat.modelId;
-      const activeProvider = selectedModelEntry?.providerId || targetChat.providerId;
-
-      streamAbortRef.current?.abort();
-      const controller = new AbortController();
-      streamAbortRef.current = controller;
-
-      const baseHandlers = createStreamHandlers(targetChat.id);
-      await api.streamCompletion(
-        targetChat.id,
-        {
-          message: text,
-          attachments: attachmentsToSend,
-          modelId: activeModel,
-          providerId: activeProvider,
-          modelParams: targetChat.modelParams || {},
-          systemPrompt: targetChat.systemPrompt,
-        },
-        {
-          ...baseHandlers,
-          onUserMessage: (userMsg, updatedTitle) => {
-            if (activeChatIdRef.current !== targetChat.id) return;
-            onMessagesChange((prev) =>
-              prev.some((m) => m.id === userMsg.id) ? prev : [...prev, userMsg]
-            );
-            if (updatedTitle && updatedTitle !== targetChat.title) {
-              onChatUpdated({ ...targetChat, title: updatedTitle });
-            }
-          },
-        },
-        controller.signal
-      );
-    } catch (err) {
-      if (!(err instanceof Error && err.name === 'AbortError')) {
-        activeStreamingChatIdRef.current = null;
+    void (async () => {
+      try {
+        const targetChat = chat || (await onCreateChatFirst());
+        activeChatIdRef.current = targetChat.id;
+        activeStreamingChatIdRef.current = targetChat.id;
         activeAttachedJobRef.current = null;
-        setError(err instanceof Error ? err.message : 'Unable to complete request.');
-        setStreaming(false);
+        const activeModel = selectedModelEntry?.id || targetChat.modelId;
+        const activeProvider = selectedModelEntry?.providerId || targetChat.providerId;
+
+        streamAbortRef.current?.abort();
+        const controller = new AbortController();
+        streamAbortRef.current = controller;
+
+        const baseHandlers = createStreamHandlers(targetChat.id);
+        await api.streamCompletion(
+          targetChat.id,
+          {
+            message: text,
+            attachments: attachmentsToSend,
+            modelId: activeModel,
+            providerId: activeProvider,
+            modelParams: targetChat.modelParams || {},
+            systemPrompt: targetChat.systemPrompt,
+          },
+          {
+            ...baseHandlers,
+            onUserMessage: (userMsg, updatedTitle) => {
+              if (activeChatIdRef.current !== targetChat.id) return;
+              onMessagesChange((prev) =>
+                prev.some((m) => m.id === userMsg.id) ? prev : [...prev, userMsg]
+              );
+              if (updatedTitle && updatedTitle !== targetChat.title) {
+                onChatUpdated({ ...targetChat, title: updatedTitle });
+              }
+            },
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if (!(err instanceof Error && err.name === 'AbortError')) {
+          activeStreamingChatIdRef.current = null;
+          activeAttachedJobRef.current = null;
+          setError(err instanceof Error ? err.message : 'Unable to complete request.');
+          setStreaming(false);
+        }
       }
-    }
+    })();
+
+    return true;
   };
 
+  const filesSelectedRef = useRef(handleFilesSelected);
+  filesSelectedRef.current = handleFilesSelected;
+  const sendMessageRef = useRef(sendMessage);
+  sendMessageRef.current = sendMessage;
+
+  const handleComposerRemoveAttachment = useCallback((id: string) => {
+    setPendingAttachments((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleComposerFilesSelected = useCallback((files: FileList | File[]) => {
+    void filesSelectedRef.current(files);
+  }, []);
+
+  const handleComposerSubmitPrompt = useCallback((promptText: string) => {
+    return sendMessageRef.current(promptText);
+  }, []);
+
   const renderReasoningBlock = (reasoning: string, key: string) => {
-    if (!reasoning.trim()) return null;
+    if (typeof reasoning !== 'string' || !reasoning.trim()) return null;
     const isOpen = Boolean(expandedReasoning[key]);
     return (
       <div className="mb-3 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50/80 dark:bg-zinc-900/70 text-xs">
@@ -748,11 +780,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
 
   const renderToolTraces = (traces: ToolCallTrace[], prefixKey: string) => {
-    if (!traces || traces.length === 0) return null;
+    if (!Array.isArray(traces) || traces.length === 0) return null;
     return (
       <div className="mb-3 space-y-2.5">
         {traces.map((trace, i) => {
-          const key = `${prefixKey}-${trace.id}-${i}`;
+          if (!trace || typeof trace !== 'object') return null;
+          const key = `${prefixKey}-${trace.id || i}-${i}`;
           const expanded = Boolean(expandedTraces[key]);
           const visuals = extractToolVisualOutputs(trace.result, trace.name);
           const displayResult = visuals.length > 0 ? summarizeToolResultForJson(trace.result) : trace.result;
@@ -771,7 +804,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-500" />
                     )}
                     <Wrench className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
-                    <span className="truncate">{trace.name}</span>
+                    <span className="truncate">{trace.name || 'tool'}</span>
                     {visuals.length > 0 && (
                       <span className="text-[10px] font-sans font-medium text-indigo-600 dark:text-indigo-400 shrink-0">
                         · Chart rendered
@@ -779,7 +812,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     )}
                   </span>
                   <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400 shrink-0">
-                    {trace.status === 'success' ? 'Completed' : 'Error'} · {trace.durationMs}ms
+                    {trace.status === 'success' ? 'Completed' : 'Error'} · {trace.durationMs ?? 0}ms
                   </span>
                 </button>
                 {expanded && (
@@ -789,7 +822,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         Arguments
                       </p>
                       <pre className="p-2 rounded bg-white dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800 overflow-x-auto text-[11px] font-mono text-slate-800 dark:text-zinc-200">
-                        {JSON.stringify(trace.args, null, 2)}
+                        {safeJsonStringify(trace.args)}
                       </pre>
                     </div>
                     <div>
@@ -797,7 +830,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         Output
                       </p>
                       <pre className="p-2 rounded bg-white dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800 overflow-x-auto text-[11px] font-mono text-slate-800 dark:text-zinc-200">
-                        {JSON.stringify(displayResult, null, 2)}
+                        {safeJsonStringify(displayResult)}
                       </pre>
                     </div>
                   </div>
@@ -812,7 +845,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
 
   const renderCitations = (citations: RagCitation[], msgKey: string) => {
-    if (!citations || citations.length === 0) return null;
+    if (!Array.isArray(citations) || citations.length === 0) return null;
     const isOpen = Boolean(expandedCitations[msgKey]);
     return (
       <div className="mt-3 pt-2.5 border-t border-slate-200/80 dark:border-zinc-800">
@@ -831,19 +864,19 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           <div className="mt-2 space-y-2">
             {citations.map((cit, idx) => (
               <div
-                key={`${cit.chunkId}-${idx}`}
+                key={`${cit?.chunkId || idx}-${idx}`}
                 className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/70 p-3 text-xs"
               >
                 <div className="flex items-center justify-between gap-2 text-slate-700 dark:text-zinc-300 font-medium">
                   <span className="truncate">
-                    [Source {idx + 1}] {cit.documentName} · {cit.collectionName}
+                    [Source {idx + 1}] {cit?.documentName || 'Document'} · {cit?.collectionName || 'Collection'}
                   </span>
                   <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400 shrink-0">
-                    Chunk #{cit.chunkIndex + 1} · Score {(cit.score * 100).toFixed(0)}%
+                    Chunk #{(cit?.chunkIndex ?? 0) + 1} · Score {((cit?.score ?? 0) * 100).toFixed(0)}%
                   </span>
                 </div>
                 <p className="mt-1.5 text-slate-600 dark:text-zinc-400 leading-relaxed whitespace-pre-wrap">
-                  {cit.excerpt}
+                  {cit?.excerpt || ''}
                 </p>
               </div>
             ))}
@@ -886,7 +919,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         </div>
       )}
       {/* Contextual Chat Controls Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-950">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-950">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <label htmlFor="chat-model-select" className="sr-only">
             Select AI Model
@@ -973,7 +1006,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       </div>
 
       {/* Messages Viewport */}
-      <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
+      <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6">
         <div className="max-w-3xl mx-auto">
           {accessibleModels.length === 0 ? (
             <div className="py-16 text-center space-y-3">
@@ -1008,7 +1041,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   <button
                     key={item.title}
                     type="button"
-                    onClick={() => void sendMessage(item.prompt)}
+                    onClick={() => sendMessage(item.prompt, { isStarter: true })}
                     className="text-left rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/60 hover:bg-slate-100/80 dark:hover:bg-zinc-800/80 p-4 transition-colors cursor-pointer"
                   >
                     <p className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
@@ -1026,6 +1059,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               {messages.map((msg) => {
                 const isUser = msg.role === 'user';
                 const actionRes = actionResults[msg.id];
+                const safeContent = typeof msg.content === 'string' ? msg.content : String(msg.content ?? '');
+                const safeAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
                 return (
                   <article
                     key={msg.id}
@@ -1033,9 +1068,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   >
                     {isUser ? (
                       <div className="max-w-[85%] space-y-2">
-                        {msg.attachments && msg.attachments.length > 0 && (
+                        {safeAttachments.length > 0 && (
                           <div className="flex flex-wrap justify-end gap-2">
-                            {msg.attachments.map((att) =>
+                            {safeAttachments.map((att) =>
                               att.kind === 'image' && att.dataUrl ? (
                                 <button
                                   key={att.id}
@@ -1071,9 +1106,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                             )}
                           </div>
                         )}
-                        {msg.content && (
+                        {safeContent && (
                           <div className="rounded-2xl bg-slate-100 dark:bg-zinc-800/90 px-4 py-3 text-sm leading-relaxed text-slate-900 dark:text-zinc-100 whitespace-pre-wrap">
-                            {msg.content}
+                            {safeContent}
                           </div>
                         )}
                       </div>
@@ -1085,7 +1120,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           </span>
                           <button
                             type="button"
-                            onClick={() => void handleCopy(msg.content, msg.id)}
+                            onClick={() => void handleCopy(safeContent, msg.id)}
                             aria-label="Copy response"
                             className="flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 cursor-pointer"
                           >
@@ -1132,7 +1167,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                               },
                             }}
                           >
-                            {msg.content}
+                            {safeContent}
                           </ReactMarkdown>
                         </div>
 
@@ -1208,7 +1243,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                   <pre className="font-mono text-[11px] text-slate-800 dark:text-zinc-200 overflow-x-auto whitespace-pre-wrap">
                                     {typeof summarizedOutput === 'string'
                                       ? summarizedOutput
-                                      : JSON.stringify(summarizedOutput, null, 2)}
+                                      : safeJsonStringify(summarizedOutput)}
                                   </pre>
                                 </>
                               )}
@@ -1272,158 +1307,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         </div>
       </div>
 
-      {/* Composer */}
-      <div className="px-4 sm:px-6 pb-4 pt-2 border-t border-slate-100 dark:border-zinc-900 bg-white dark:bg-zinc-950">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void sendMessage();
-          }}
-          className="max-w-3xl mx-auto space-y-2"
-        >
-          {(pendingAttachments.length > 0 || uploadingAttachments) && (
-            <div className="flex flex-wrap items-center gap-2">
-              {pendingAttachments.map((att) =>
-                att.kind === 'image' && att.dataUrl ? (
-                  <div
-                    key={att.id}
-                    className="relative group flex items-center gap-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 p-1.5 pr-7"
-                  >
-                    <img
-                      src={att.dataUrl}
-                      alt={att.name}
-                      referrerPolicy="no-referrer"
-                      className="w-10 h-10 rounded-lg object-cover shrink-0"
-                    />
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium text-slate-800 dark:text-zinc-200 truncate max-w-[140px]">
-                        {att.name}
-                      </p>
-                      <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-zinc-400">
-                        {formatAttachmentBytes(att.sizeBytes)}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
-                      }
-                      aria-label={`Remove ${att.name}`}
-                      className="absolute top-1.5 right-1.5 p-1 rounded-md text-slate-400 hover:text-slate-800 dark:hover:text-zinc-100 hover:bg-slate-200/70 dark:hover:bg-zinc-800 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ) : (
-                  <div
-                    key={att.id}
-                    className="relative flex items-center gap-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 px-3 py-2 pr-8"
-                  >
-                    <FileText className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium text-slate-800 dark:text-zinc-200 truncate max-w-[160px]">
-                        {att.name}
-                      </p>
-                      <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-zinc-400">
-                        {formatAttachmentBytes(att.sizeBytes)}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
-                      }
-                      aria-label={`Remove ${att.name}`}
-                      className="absolute top-2 right-1.5 p-1 rounded-md text-slate-400 hover:text-slate-800 dark:hover:text-zinc-100 hover:bg-slate-200/70 dark:hover:bg-zinc-800 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )
-              )}
-              {uploadingAttachments && (
-                <div className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-zinc-400 px-2 py-1">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400" />
-                  <span>Processing attachments...</span>
-                </div>
-              )}
-            </div>
-          )}
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept="image/*,.pdf,.txt,.md,.csv,.tsv,.json,.jsonl,.yaml,.yml,.xml,.html,.css,.js,.jsx,.ts,.tsx,.py,.sql,.log,.docx,.xlsx,.svg"
-            onChange={(e) => {
-              if (e.target.files) void handleFilesSelected(e.target.files);
-            }}
-            className="hidden"
-            aria-label="Upload files or images"
-          />
-
-          <div className="flex items-end gap-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2 focus-within:ring-2 focus-within:ring-blue-600/30 focus-within:border-blue-600 transition-colors">
-            <button
-              type="button"
-              disabled={
-                streaming ||
-                uploadingAttachments ||
-                accessibleModels.length === 0 ||
-                pendingAttachments.length >= 5
-              }
-              onClick={() => fileInputRef.current?.click()}
-              aria-label="Attach files or images"
-              title="Attach files or images (PDF, DOCX, XLSX, CSV, code, PNG, JPG, WebP)"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition-colors shrink-0 cursor-pointer"
-            >
-              <Paperclip className="w-4 h-4" />
-            </button>
-            <label htmlFor="chat-composer" className="sr-only">
-              Message prompt
-            </label>
-            <textarea
-              id="chat-composer"
-              rows={2}
-              value={input}
-              disabled={accessibleModels.length === 0}
-              onChange={(e) => setInput(e.target.value)}
-              onPaste={(e) => {
-                const files = e.clipboardData?.files;
-                if (files && files.length > 0) {
-                  e.preventDefault();
-                  void handleFilesSelected(files);
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void sendMessage();
-                }
-              }}
-              placeholder={
-                accessibleModels.length === 0
-                  ? 'No authorized models assigned yet...'
-                  : 'Send a message, or attach / paste files & images... (Shift+Enter for new line)'
-              }
-              className="flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none max-h-48 disabled:opacity-50"
-            />
-            <button
-              type="submit"
-              disabled={
-                streaming ||
-                uploadingAttachments ||
-                (!input.trim() && pendingAttachments.length === 0) ||
-                accessibleModels.length === 0
-              }
-              aria-label="Send message"
-              className="min-h-[40px] flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white px-4 py-2 text-xs font-medium transition-colors shrink-0 cursor-pointer"
-            >
-              <Send className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Send</span>
-            </button>
-          </div>
-        </form>
-      </div>
+      {/* Composer (isolated component so typing never re-renders chat messages or chart iframes) */}
+      <ChatComposer
+        disabledNoModels={accessibleModels.length === 0}
+        streaming={streaming}
+        uploadingAttachments={uploadingAttachments}
+        pendingAttachments={pendingAttachments}
+        onRemoveAttachment={handleComposerRemoveAttachment}
+        onFilesSelected={handleComposerFilesSelected}
+        onSubmitPrompt={handleComposerSubmitPrompt}
+        formatAttachmentBytes={formatAttachmentBytes}
+      />
 
       {/* Image Lightbox Modal */}
       {lightboxImage && (

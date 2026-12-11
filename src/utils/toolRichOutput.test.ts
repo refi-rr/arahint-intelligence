@@ -100,3 +100,15 @@ test('summarizeToolResultForJson compacts large HTML and base64 visual payloads 
   assert.match(String(summarized.html), /Interactive HTML chart rendered inline/);
   assert.match(String((summarized._embeds as string[])[0]), /Embedded visual #1 rendered inline/);
 });
+
+test('buildSandboxedChartDocument injects base styles right inside plain <head> and extractToolVisualOutputs handles circular payloads safely', () => {
+  const plainHeadDoc = '<!DOCTYPE html><html><head><title>Plain Head</title></head><body><div>OK</div></body></html>';
+  const enhanced = buildSandboxedChartDocument(plainHeadDoc, 'Plain');
+  assert.match(enhanced, /<head>\s*<style data-arahint-chart-frame>/);
+
+  const circular: Record<string, unknown> = { ok: true };
+  circular.self = circular;
+  assert.deepEqual(extractToolVisualOutputs(circular, 'bad_tool'), []);
+  assert.doesNotThrow(() => summarizeToolResultForJson(circular));
+});
+

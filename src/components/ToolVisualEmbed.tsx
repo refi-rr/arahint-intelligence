@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { BarChart3, Download, Image as ImageIcon, Maximize2, X } from 'lucide-react';
 import { buildSandboxedChartDocument, type ToolVisualOutput } from '../utils/toolRichOutput';
 
@@ -27,21 +27,35 @@ function triggerDownload(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function ToolVisualEmbed({ visuals, compact = false }: ToolVisualEmbedProps) {
-  const [expanded, setExpanded] = useState<ToolVisualOutput | null>(null);
+export const ToolVisualEmbed: React.FC<ToolVisualEmbedProps> = React.memo(
+  ({ visuals, compact = false }) => {
+    const [expanded, setExpanded] = useState<ToolVisualOutput | null>(null);
 
-  useEffect(() => {
-    if (!expanded) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setExpanded(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [expanded]);
+    const preparedVisuals = useMemo(
+      () =>
+        visuals.map((visual) => {
+          const isHtml = visual.kind === 'html' && Boolean(visual.html);
+          return {
+            visual,
+            isHtml,
+            srcDoc: isHtml ? buildSandboxedChartDocument(visual.html!, visual.title) : '',
+          };
+        }),
+      [visuals]
+    );
 
-  if (!visuals.length) return null;
+    useEffect(() => {
+      if (!expanded) return;
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          setExpanded(null);
+        }
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }, [expanded]);
+
+    if (!preparedVisuals.length) return null;
 
   const handleDownload = (visual: ToolVisualOutput) => {
     if (visual.kind === 'html' && visual.html) {
@@ -65,11 +79,7 @@ export function ToolVisualEmbed({ visuals, compact = false }: ToolVisualEmbedPro
   return (
     <>
       <div className="mt-2.5 space-y-3" data-testid="tool-visual-embeds">
-        {visuals.map((visual) => {
-          const isHtml = visual.kind === 'html' && Boolean(visual.html);
-          const srcDoc = isHtml
-            ? buildSandboxedChartDocument(visual.html!, visual.title)
-            : '';
+        {preparedVisuals.map(({ visual, isHtml, srcDoc }) => {
 
           return (
             <div
@@ -211,5 +221,8 @@ export function ToolVisualEmbed({ visuals, compact = false }: ToolVisualEmbedPro
         </div>
       )}
     </>
-  );
-}
+    );
+  }
+);
+
+ToolVisualEmbed.displayName = 'ToolVisualEmbed';
