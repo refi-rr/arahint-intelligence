@@ -1,10 +1,18 @@
 import { spawn } from 'node:child_process';
 import { PYTHON_OPENWEBUI_SHIM } from './pythonSandboxShim.ts';
-import type { ToolParameterProperty, ToolParametersSchema } from '../types.ts';
+import type { ToolDefinitionRecord, ToolParameterProperty, ToolParametersSchema } from '../types.ts';
+
+export interface ParsedPythonToolMethod {
+  name: string;
+  description: string;
+  parameters: ToolParametersSchema;
+  isAsync?: boolean;
+}
 
 export interface ParsedPythonTool {
   entrypoint: string;
   availableEntrypoints: string[];
+  availableMethods?: ParsedPythonToolMethod[];
   description: string;
   parameters: ToolParametersSchema;
   hasValves: boolean;
@@ -474,28 +482,11 @@ function parseDocstringParamDescriptions(docstring: string): Record<string, stri
   return descMap;
 }
 
-/**
- * Parses an OpenWebUI-compatible Python `class Tools:` definition to extract
- * callable method names, docstring description, Valves metadata, and JSON Schema parameters.
- */
-export function parseOpenWebUIPythonTool(
-  source: string,
-  preferredEntrypoint?: string
-): ParsedPythonTool {
-  const normalized = normalizePythonSource(source);
-  validatePythonToolSource(normalized);
-
-  const methods = extractToolsClassMethods(normalized);
-  if (methods.length === 0) {
-    throw new Error(
-      'No public method found inside `class Tools:`. Define at least one `def my_tool(self, ...):` or `async def my_tool(self, ...):` method.'
-    );
-  }
-
-  const chosen =
-    (preferredEntrypoint && methods.find((m) => m.name === preferredEntrypoint)) || methods[0];
-
-  const afterDef = normalized.slice(chosen.bodyStart, chosen.bodyStart + 1500);
+function buildMethodMetadata(
+  normalized: string,
+  method: ExtractedMethod
+): ParsedPythonToolMethod {
+  const afterDef = normalized.slice(method.bodyStart, method.bodyStart + 1800);
   const docMatch = afterDef.match(/^\s*(?:"""([\s\S]*?)"""|'''([\s\S]*?)''')/);
   const rawDocstring = docMatch?.[1] || docMatch?.[2] || '';
   const docParamMap = rawDocstring ? parseDocstringParamDescriptions(rawDocstring) : {};
@@ -504,12 +495,12 @@ export function parseOpenWebUIPythonTool(
     .split(/\n\s*(?::param\b|:return\b|Args:|Returns:|Raises:)/)[0]
     .replace(/\s+/g, ' ')
     .trim();
-  const description = (summaryDoc || `Execute Python tool ${chosen.name}`).slice(0, 320);
+  const description = (summaryDoc || `Execute Python tool ${method.name}`).slice(0, 320);
 
   const properties: Record<string, ToolParameterProperty> = {};
   const required: string[] = [];
 
-  const rawList = splitTopLevelParams(chosen.rawParams);
+  const rawList = splitTopLevelParams(method.rawParams);
   for (const param of rawList) {
     if (param === 'self' || param === '*' || param === '/') continue;
     const part = splitParamParts(param);
@@ -532,14 +523,124 @@ export function parseOpenWebUIPythonTool(
   }
 
   return {
-    entrypoint: chosen.name,
-    availableEntrypoints: methods.map((m) => m.name),
+    name: method.name,
     description,
     parameters: {
       type: 'object',
       properties,
       required,
     },
+  };
+}
+
+/**
+ * Extracts metadata and JSON schemas for ALL public methods defined on `class Tools:`
+ * (matching OpenWebUI's multi-method toolpack behavior).
+ */
+export function parseAllOpenWebUIPythonToolMethods(source: string): ParsedPythonToolMethod[] {
+  const normalized = normalizePythonSource(source);
+  const methods = extractToolsClassMethods(normalized);
+  return methods.map((m) => buildMethodMetadata(normalized, m));
+}
+
+/**
+ * Expands multi-method OpenWebUI Python `class Tools:` records into one callable
+ * ToolDefinitionRecord per public method (e.g. `analyze_market`, `render_smart_chart`)
+ * so LLMs can invoke every method in a toolpack just like in OpenWebUI.
+ */
+export function expandToolsForModelExecution(
+  tools: ToolDefinitionRecord[]
+): ToolDefinitionRecord[] {
+  const expanded: ToolDefinitionRecord[] = [];
+  const usedNames = new Set<string>();
+
+  const claimUniqueName = (preferred: string, fallbackPrefix: string): string => {
+    const clean = preferred.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'tool';
+    if (!usedNames.has(clean)) {
+      usedNames.add(clean);
+      return clean;
+    }
+    const prefixed = `${fallbackPrefix}_${clean}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+    if (!usedNames.has(prefixed)) {
+      usedNames.add(prefixed);
+      return prefixed;
+    }
+    let idx = 2;
+    while (idx < 99) {
+      const candidate = `${prefixed.slice(0, 60)}_${idx}`;
+      if (!usedNames.has(candidate)) {
+        usedNames.add(candidate);
+        return candidate;
+      }
+      idx++;
+    }
+    return prefixed;
+  };
+
+  for (const tool of tools) {
+    if (tool.kind !== 'python' || !tool.pythonCode?.trim()) {
+      usedNames.add(tool.name);
+      expanded.push(tool);
+      continue;
+    }
+
+    let methods: ParsedPythonToolMethod[] = [];
+    try {
+      methods = parseAllOpenWebUIPythonToolMethods(tool.pythonCode);
+    } catch {
+      methods = [];
+    }
+
+    if (methods.length <= 1) {
+      usedNames.add(tool.name);
+      expanded.push(tool);
+      continue;
+    }
+
+    for (const method of methods) {
+      const fnName = claimUniqueName(method.name, tool.name);
+      const descPrefix = tool.name && tool.name !== method.name ? `[${tool.name}] ` : '';
+      expanded.push({
+        ...tool,
+        name: fnName,
+        pythonEntrypoint: method.name,
+        description: `${descPrefix}${method.description}`.slice(0, 380),
+        parameters: method.parameters,
+      });
+    }
+  }
+
+  return expanded;
+}
+
+/**
+ * Parses an OpenWebUI-compatible Python `class Tools:` definition to extract
+ * callable method names, docstring description, Valves metadata, and JSON Schema parameters.
+ */
+export function parseOpenWebUIPythonTool(
+  source: string,
+  preferredEntrypoint?: string
+): ParsedPythonTool {
+  const normalized = normalizePythonSource(source);
+  validatePythonToolSource(normalized);
+
+  const methods = extractToolsClassMethods(normalized);
+  if (methods.length === 0) {
+    throw new Error(
+      'No public method found inside `class Tools:`. Define at least one `def my_tool(self, ...):` or `async def my_tool(self, ...):` method.'
+    );
+  }
+
+  const allMeta = methods.map((m) => buildMethodMetadata(normalized, m));
+  const chosenMeta =
+    (preferredEntrypoint && allMeta.find((m) => m.name === preferredEntrypoint)) || allMeta[0];
+
+  return {
+    entrypoint: chosenMeta.name,
+    availableEntrypoints: allMeta.map((m) => m.name),
+    availableMethods: allMeta,
+    description: chosenMeta.description,
+    parameters: chosenMeta.parameters,
     hasValves: /\bclass\s+(?:User)?Valves\b/.test(normalized),
   };
 }
@@ -829,6 +930,7 @@ export async function inspectAndValidatePythonTool(
   return {
     entrypoint: baseMeta.entrypoint,
     availableEntrypoints: baseMeta.availableEntrypoints,
+    availableMethods: tsFallback?.availableMethods,
     description: tsFallback?.description && tsFallback.description !== `Execute Python tool ${baseMeta.entrypoint}`
       ? tsFallback.description
       : baseMeta.description,
@@ -946,7 +1048,7 @@ export async function executePythonToolIsolated(params: {
   const normalized = normalizePythonSource(params.source);
   validatePythonToolSource(normalized);
 
-  const timeoutMs = Math.min(25000, Math.max(1000, params.timeoutMs ?? 12000));
+  const timeoutMs = Math.min(45000, Math.max(1000, params.timeoutMs ?? 25000));
 
   return new Promise((resolve, reject) => {
     const child = spawn('python3', ['-I', '-c', PYTHON_SANDBOX_RUNNER], {
@@ -973,7 +1075,7 @@ export async function executePythonToolIsolated(params: {
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8');
-      if (stdout.length > 2_097_152) {
+      if (stdout.length > 4_194_304) {
         child.kill('SIGKILL');
       }
     });

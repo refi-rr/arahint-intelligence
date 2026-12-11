@@ -4,6 +4,7 @@ import {
   buildDiscoveryCandidateUrls,
   extractDiscoveredModelIds,
 } from '../lib/providerUtils.ts';
+import { expandToolsForModelExecution } from '../lib/pythonToolEngine.ts';
 import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
 import type {
   ChatAttachment,
@@ -71,24 +72,84 @@ export function extractThinkBlocks(raw: string): { content: string; reasoning: s
   };
 }
 
+function summarizeHtmlForModel(rawHtml: string): string {
+  return rawHtml
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 4000);
+}
+
+function isVisualHtmlString(val: unknown): val is string {
+  if (typeof val !== 'string') return false;
+  const low = val.trim().toLowerCase();
+  if (low.length < 16) return false;
+  return (
+    low.startsWith('<!doctype html') ||
+    low.startsWith('<html') ||
+    low.startsWith('<svg') ||
+    low.includes('plotly-graph-div') ||
+    low.includes('plotly.newplot') ||
+    (low.includes('<canvas') && low.includes('<script'))
+  );
+}
+
 function compactToolResultForModel(result: unknown): unknown {
+  const renderedNote =
+    'Interactive chart/visual HTML has been rendered directly inline in the chat UI for the user. Summarize key insights clearly without claiming charts cannot be rendered or drawing an ASCII replacement.';
+
+  if (isVisualHtmlString(result)) {
+    return {
+      _type: 'html_response',
+      rendered_in_ui: true,
+      media_type: 'text/html',
+      html_length: result.length,
+      note: renderedNote,
+      text_summary: summarizeHtmlForModel(result) || 'Rendered interactive HTML chart/output.',
+    };
+  }
+
   if (result && typeof result === 'object' && !Array.isArray(result)) {
     const rec = result as Record<string, unknown>;
     if ((rec._type === 'html_response' || rec._type === 'http_response') && typeof rec.html === 'string') {
-      const strippedText = rec.html
-        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 6000);
+      const strippedText = summarizeHtmlForModel(rec.html);
       return {
         _type: rec._type,
+        rendered_in_ui: true,
         status_code: rec.status_code,
         media_type: rec.media_type,
         html_length: rec.html.length,
+        note: renderedNote,
+        message: typeof rec.message === 'string' ? rec.message.slice(0, 4000) : undefined,
         text_summary: strippedText || 'Rendered interactive HTML chart/output.',
       };
+    }
+
+    // Compact any dict carrying embedded HTML/chart strings or _embeds
+    const htmlFieldKeys = ['html', 'chart_html', 'figure_html', 'embed_html', 'svg'];
+    const hasEmbeddedVisual =
+      (Array.isArray(rec._embeds) && rec._embeds.length > 0) ||
+      htmlFieldKeys.some((k) => isVisualHtmlString(rec[k]));
+
+    if (hasEmbeddedVisual) {
+      const compacted: Record<string, unknown> = {
+        rendered_in_ui: true,
+        note: renderedNote,
+      };
+      for (const [k, v] of Object.entries(rec)) {
+        if (k === '_embeds' && Array.isArray(v)) {
+          compacted._embeds_count = v.length;
+        } else if (htmlFieldKeys.includes(k) && typeof v === 'string') {
+          compacted[`${k}_length`] = v.length;
+          const summary = summarizeHtmlForModel(v);
+          if (summary) compacted[`${k}_summary`] = summary;
+        } else {
+          compacted[k] = v;
+        }
+      }
+      result = compacted;
     }
   }
   try {
@@ -128,18 +189,22 @@ function resolveThinkingBudget(mp?: ModelParameters): number | undefined {
 export async function runProviderCompletion(
   params: RunCompletionParams
 ): Promise<RunCompletionResult> {
-  switch (params.provider.type) {
+  const expandedParams: RunCompletionParams = {
+    ...params,
+    tools: expandToolsForModelExecution(params.tools),
+  };
+  switch (expandedParams.provider.type) {
     case 'gemini-builtin':
     case 'gemini':
-      return runGeminiCompletion(params);
+      return runGeminiCompletion(expandedParams);
     case 'openai-compatible':
-      return runOpenAICompatibleCompletion(params);
+      return runOpenAICompatibleCompletion(expandedParams);
     case 'ollama':
-      return runOllamaCompletion(params);
+      return runOllamaCompletion(expandedParams);
     case 'anthropic':
-      return runAnthropicCompletion(params);
+      return runAnthropicCompletion(expandedParams);
     default:
-      throw new Error(`Unsupported provider type: ${params.provider.type}`);
+      throw new Error(`Unsupported provider type: ${expandedParams.provider.type}`);
   }
 }
 
@@ -591,79 +656,115 @@ async function runOllamaCompletion(params: RunCompletionParams): Promise<RunComp
     }
   }
 
-  const body: Record<string, unknown> = {
-    model: params.modelId,
-    messages,
-    tools: ollamaTools.length > 0 ? ollamaTools : undefined,
-    stream: false,
-  };
-  if (Object.keys(options).length > 0) body.options = options;
-  if (mp?.reasoningEffort && mp.reasoningEffort !== 'off') {
-    body.think = true;
-  }
-
-  throwIfAborted(params.signal);
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal: params.signal,
-    body: JSON.stringify(body),
-  });
-
-  if (!resp.ok) {
-    const errText = await resp.text();
-    throw new Error(`Ollama endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
-  }
-
-  const data = (await resp.json()) as {
-    prompt_eval_count?: number;
-    eval_count?: number;
-    message?: {
-      content?: string;
-      thinking?: string;
-      tool_calls?: Array<{ function: { name: string; arguments: Record<string, unknown> } }>;
-    };
-  };
-
   const toolTraces: ToolCallTrace[] = [];
-  if (data.message?.tool_calls && data.message.tool_calls.length > 0) {
-    for (const tc of data.message.tool_calls) {
-      const tool = params.tools.find((t) => t.name === tc.function.name);
-      if (tool) {
-        const trace = await executeToolDefinition({
-          tool,
-          args: tc.function.arguments || {},
-          userId: params.userId,
-          collectionIds: params.collectionIds,
-        });
+  let reasoningAccum = '';
+  let lastUsage: CompletionUsage | undefined;
+
+  for (let hop = 0; hop < 4; hop++) {
+    throwIfAborted(params.signal);
+    const body: Record<string, unknown> = {
+      model: params.modelId,
+      messages,
+      tools: ollamaTools.length > 0 ? ollamaTools : undefined,
+      stream: false,
+    };
+    if (Object.keys(options).length > 0) body.options = options;
+    if (mp?.reasoningEffort && mp.reasoningEffort !== 'off') {
+      body.think = true;
+    }
+
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: params.signal,
+      body: JSON.stringify(body),
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(`Ollama endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
+    }
+
+    const data = (await resp.json()) as {
+      prompt_eval_count?: number;
+      eval_count?: number;
+      message?: {
+        content?: string;
+        thinking?: string;
+        tool_calls?: Array<{ function: { name: string; arguments: Record<string, unknown> } }>;
+      };
+    };
+
+    if (typeof data.prompt_eval_count === 'number' || typeof data.eval_count === 'number') {
+      lastUsage = {
+        promptTokens: Number(data.prompt_eval_count || 0),
+        completionTokens: Number(data.eval_count || 0),
+        totalTokens: Number(data.prompt_eval_count || 0) + Number(data.eval_count || 0),
+      };
+    }
+
+    if (data.message?.thinking) {
+      reasoningAccum = [reasoningAccum, data.message.thinking].filter(Boolean).join('\n\n');
+    }
+
+    if (data.message?.tool_calls && data.message.tool_calls.length > 0) {
+      messages.push({
+        role: 'assistant',
+        content: data.message.content || '',
+        tool_calls: data.message.tool_calls,
+      });
+
+      for (const tc of data.message.tool_calls) {
+        const tool = params.tools.find((t) => t.name === tc.function.name);
+        const args =
+          tc.function.arguments && typeof tc.function.arguments === 'object'
+            ? tc.function.arguments
+            : {};
+        const trace = tool
+          ? await executeToolDefinition({
+              tool,
+              args,
+              userId: params.userId,
+              collectionIds: params.collectionIds,
+            })
+          : {
+              id: `ollama-${hop}-${tc.function.name}`,
+              name: tc.function.name,
+              args,
+              result: { error: `Tool "${tc.function.name}" is not enabled.` },
+              durationMs: 0,
+              status: 'error' as const,
+            };
         toolTraces.push(trace);
         params.callbacks.onToolCall(trace);
+        messages.push({
+          role: 'tool',
+          tool_name: tc.function.name,
+          content: JSON.stringify(compactToolResultForModel(trace.result)),
+        });
       }
+      continue;
     }
+
+    const parsedThink = extractThinkBlocks(data.message?.content || '');
+    const reasoning = [reasoningAccum, parsedThink.reasoning].filter(Boolean).join('\n\n');
+    const text = parsedThink.content;
+
+    if (reasoning) params.callbacks.onReasoning?.(reasoning);
+    if (text) params.callbacks.onDelta(text);
+    return {
+      content: text,
+      reasoning: reasoning || undefined,
+      toolCalls: toolTraces,
+      usage: lastUsage,
+    };
   }
 
-  const parsedThink = extractThinkBlocks(data.message?.content || '');
-  const reasoning = [data.message?.thinking || '', parsedThink.reasoning]
-    .filter(Boolean)
-    .join('\n\n');
-  const text = parsedThink.content;
-
-  const usage: CompletionUsage | undefined =
-    typeof data.prompt_eval_count === 'number' || typeof data.eval_count === 'number'
-      ? {
-          promptTokens: Number(data.prompt_eval_count || 0),
-          completionTokens: Number(data.eval_count || 0),
-          totalTokens: Number(data.prompt_eval_count || 0) + Number(data.eval_count || 0),
-        }
-      : undefined;
-
-  if (reasoning) params.callbacks.onReasoning?.(reasoning);
-  if (text) params.callbacks.onDelta(text);
   return {
-    content: text,
-    reasoning: reasoning || undefined,
+    content: '',
+    reasoning: reasoningAccum || undefined,
     toolCalls: toolTraces,
-    usage,
+    usage: lastUsage,
   };
 }
 
@@ -676,102 +777,173 @@ async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunC
   const maxTokens = typeof mp?.maxTokens === 'number' ? mp.maxTokens : 2048;
   const budget = resolveThinkingBudget(mp);
 
-  const body: Record<string, unknown> = {
-    model: params.modelId,
-    max_tokens: budget && budget >= maxTokens ? budget + 1024 : maxTokens,
-    system: params.systemPrompt || undefined,
-    messages: params.history
-      .filter((m) => m.role === 'user' || m.role === 'assistant')
-      .map((m) => {
-        const text = formatPromptWithAttachments(m.content, m.attachments);
-        const images = (m.attachments || [])
-          .filter((att) => att.kind === 'image')
-          .map((att) => extractBase64FromDataUrl(att.dataUrl))
-          .filter((v): v is { mimeType: string; data: string } => Boolean(v));
-        if (images.length > 0) {
-          const blocks: Array<Record<string, unknown>> = [];
-          if (text.trim()) blocks.push({ type: 'text', text });
-          for (const img of images) {
-            blocks.push({
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: img.mimeType,
-                data: img.data,
-              },
-            });
-          }
-          return { role: m.role, content: blocks };
+  const anthropicMessages: Array<Record<string, unknown>> = params.history
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .map((m) => {
+      const text = formatPromptWithAttachments(m.content, m.attachments);
+      const images = (m.attachments || [])
+        .filter((att) => att.kind === 'image')
+        .map((att) => extractBase64FromDataUrl(att.dataUrl))
+        .filter((v): v is { mimeType: string; data: string } => Boolean(v));
+      if (images.length > 0) {
+        const blocks: Array<Record<string, unknown>> = [];
+        if (text.trim()) blocks.push({ type: 'text', text });
+        for (const img of images) {
+          blocks.push({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: img.mimeType,
+              data: img.data,
+            },
+          });
         }
-        return { role: m.role, content: text };
-      }),
-  };
+        return { role: m.role, content: blocks };
+      }
+      return { role: m.role, content: text };
+    });
 
+  const anthropicTools = params.tools.map((t) => ({
+    name: t.name,
+    description: t.description,
+    input_schema: t.parameters,
+  }));
+
+  const extraAnthropic: Record<string, unknown> = {};
   if (mp) {
-    if (typeof mp.temperature === 'number' && !budget) body.temperature = mp.temperature;
-    if (typeof mp.topP === 'number') body.top_p = mp.topP;
-    if (typeof mp.topK === 'number') body.top_k = mp.topK;
+    if (typeof mp.temperature === 'number' && !budget) extraAnthropic.temperature = mp.temperature;
+    if (typeof mp.topP === 'number') extraAnthropic.top_p = mp.topP;
+    if (typeof mp.topK === 'number') extraAnthropic.top_k = mp.topK;
     if (Array.isArray(mp.stopSequences) && mp.stopSequences.length > 0) {
-      body.stop_sequences = mp.stopSequences;
+      extraAnthropic.stop_sequences = mp.stopSequences;
     }
     if (typeof budget === 'number' && budget >= 1024) {
-      body.thinking = { type: 'enabled', budget_tokens: budget };
+      extraAnthropic.thinking = { type: 'enabled', budget_tokens: budget };
     }
     if (mp.customParams && typeof mp.customParams === 'object') {
       for (const [k, v] of Object.entries(mp.customParams)) {
-        if (!['model', 'messages', 'system'].includes(k)) {
-          body[k] = v;
+        if (!['model', 'messages', 'system', 'tools'].includes(k)) {
+          extraAnthropic[k] = v;
         }
       }
     }
   }
 
-  throwIfAborted(params.signal);
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': params.provider.apiKey,
-      'anthropic-version': '2023-06-01',
-    },
-    signal: params.signal,
-    body: JSON.stringify(body),
-  });
+  const toolTraces: ToolCallTrace[] = [];
+  let reasoningAccum = '';
+  let lastUsage: CompletionUsage | undefined;
 
-  if (!resp.ok) {
-    const errText = await resp.text();
-    throw new Error(`Anthropic endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
-  }
+  for (let hop = 0; hop < 4; hop++) {
+    throwIfAborted(params.signal);
+    const body: Record<string, unknown> = {
+      ...extraAnthropic,
+      model: params.modelId,
+      max_tokens: budget && budget >= maxTokens ? budget + 1024 : maxTokens,
+      system: params.systemPrompt || undefined,
+      messages: anthropicMessages,
+      ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
+    };
 
-  const data = (await resp.json()) as {
-    usage?: { input_tokens?: number; output_tokens?: number };
-    content?: Array<{ type: string; text?: string; thinking?: string }>;
-  };
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': params.provider.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      signal: params.signal,
+      body: JSON.stringify(body),
+    });
 
-  const reasoning = (data.content || [])
-    .filter((b) => b.type === 'thinking' && b.thinking)
-    .map((b) => b.thinking!)
-    .join('\n\n');
-  const text = (data.content || [])
-    .filter((b) => b.type === 'text' && b.text)
-    .map((b) => b.text!)
-    .join('\n');
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(`Anthropic endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
+    }
 
-  const usage: CompletionUsage | undefined = data.usage
-    ? {
+    const data = (await resp.json()) as {
+      usage?: { input_tokens?: number; output_tokens?: number };
+      content?: Array<{
+        type: string;
+        text?: string;
+        thinking?: string;
+        id?: string;
+        name?: string;
+        input?: Record<string, unknown>;
+      }>;
+    };
+
+    if (data.usage) {
+      lastUsage = {
         promptTokens: Number(data.usage.input_tokens || 0),
         completionTokens: Number(data.usage.output_tokens || 0),
         totalTokens: Number(data.usage.input_tokens || 0) + Number(data.usage.output_tokens || 0),
-      }
-    : undefined;
+      };
+    }
 
-  if (reasoning) params.callbacks.onReasoning?.(reasoning);
-  if (text) params.callbacks.onDelta(text);
+    const blocks = data.content || [];
+    const hopThinking = blocks
+      .filter((b) => b.type === 'thinking' && b.thinking)
+      .map((b) => b.thinking!)
+      .join('\n\n');
+    if (hopThinking) {
+      reasoningAccum = [reasoningAccum, hopThinking].filter(Boolean).join('\n\n');
+    }
+
+    const toolUses = blocks.filter((b) => b.type === 'tool_use' && b.name && b.id);
+    if (toolUses.length > 0) {
+      anthropicMessages.push({ role: 'assistant', content: blocks });
+      const toolResultBlocks: Array<Record<string, unknown>> = [];
+      for (const tu of toolUses) {
+        const tool = params.tools.find((t) => t.name === tu.name);
+        const args = tu.input && typeof tu.input === 'object' ? tu.input : {};
+        const trace = tool
+          ? await executeToolDefinition({
+              tool,
+              args,
+              userId: params.userId,
+              collectionIds: params.collectionIds,
+            })
+          : {
+              id: tu.id!,
+              name: tu.name!,
+              args,
+              result: { error: `Tool "${tu.name}" is not enabled.` },
+              durationMs: 0,
+              status: 'error' as const,
+            };
+        toolTraces.push(trace);
+        params.callbacks.onToolCall(trace);
+        toolResultBlocks.push({
+          type: 'tool_result',
+          tool_use_id: tu.id!,
+          content: JSON.stringify(compactToolResultForModel(trace.result)),
+          is_error: trace.status === 'error',
+        });
+      }
+      anthropicMessages.push({ role: 'user', content: toolResultBlocks });
+      continue;
+    }
+
+    const text = blocks
+      .filter((b) => b.type === 'text' && b.text)
+      .map((b) => b.text!)
+      .join('\n');
+
+    if (reasoningAccum) params.callbacks.onReasoning?.(reasoningAccum);
+    if (text) params.callbacks.onDelta(text);
+    return {
+      content: text,
+      reasoning: reasoningAccum || undefined,
+      toolCalls: toolTraces,
+      usage: lastUsage,
+    };
+  }
+
   return {
-    content: text,
-    reasoning: reasoning || undefined,
-    toolCalls: [],
-    usage,
+    content: '',
+    reasoning: reasoningAccum || undefined,
+    toolCalls: toolTraces,
+    usage: lastUsage,
   };
 }
 

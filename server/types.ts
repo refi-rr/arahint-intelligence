@@ -197,6 +197,12 @@ export interface ToolParametersSchema {
   required?: string[];
 }
 
+export interface ToolMethodMeta {
+  name: string;
+  description: string;
+  parameters: ToolParametersSchema;
+}
+
 export interface ToolDefinitionRecord {
   id: string;
   userId: string;
@@ -207,6 +213,7 @@ export interface ToolDefinitionRecord {
   webhookMethod: 'POST' | 'GET';
   pythonCode: string;
   pythonEntrypoint: string;
+  availableMethods?: ToolMethodMeta[];
   valves?: Record<string, unknown>;
   parameters: ToolParametersSchema;
   enabled: boolean;

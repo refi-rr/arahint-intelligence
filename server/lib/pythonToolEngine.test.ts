@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   executePythonToolIsolated,
+  expandToolsForModelExecution,
   inspectAndValidatePythonTool,
+  parseAllOpenWebUIPythonToolMethods,
   parseOpenWebUIPythonTool,
   validatePythonToolSource,
 } from './pythonToolEngine.ts';
+import type { ToolDefinitionRecord } from '../types.ts';
 
 const REALISTIC_OPENWEBUI_TOOL = `"""
 title: Enterprise Currency & Tax Calculator
@@ -492,3 +495,108 @@ class Tools:
     /Blocked import at line/i
   );
 });
+
+test('expandToolsForModelExecution exposes all public methods of multi-method Python tools while preserving single-method tool names and handling collisions', () => {
+  const methods = parseAllOpenWebUIPythonToolMethods(PLOTLY_TRADING_TOOL);
+  assert.deepEqual(
+    methods.map((m) => m.name),
+    ['analyze_market', 'render_chart']
+  );
+
+  const toolkitTool: ToolDefinitionRecord = {
+    id: 'tool-toolkit',
+    userId: '',
+    name: 'arahint_trading_toolkit',
+    description: 'Market Data & TA Toolkit',
+    kind: 'python',
+    enabled: true,
+    webhookUrl: '',
+    webhookMethod: 'POST',
+    parameters: methods[0].parameters,
+    pythonCode: PLOTLY_TRADING_TOOL,
+    pythonEntrypoint: 'analyze_market',
+    createdAt: '2026-12-11T00:00:00.000Z',
+  };
+
+  const singleMethodTool: ToolDefinitionRecord = {
+    id: 'tool-single',
+    userId: '',
+    name: 'custom_alias_scanner',
+    description: 'Single method tool',
+    kind: 'python',
+    enabled: true,
+    webhookUrl: '',
+    webhookMethod: 'POST',
+    parameters: {
+      type: 'object',
+      properties: { symbol: { type: 'string', description: 'Trading pair symbol' } },
+      required: [],
+    },
+    pythonCode: `class Tools:\n    def scan_only(self, symbol: str = "BTCUSDT") -> dict:\n        """Scan."""\n        return {"symbol": symbol}\n`,
+    pythonEntrypoint: 'scan_only',
+    createdAt: '2026-12-11T00:00:00.000Z',
+  };
+
+  const duplicateToolkit: ToolDefinitionRecord = {
+    ...toolkitTool,
+    id: 'tool-toolkit-v2',
+    name: 'alt_toolkit',
+  };
+
+  const expanded = expandToolsForModelExecution([toolkitTool, singleMethodTool, duplicateToolkit]);
+  const names = expanded.map((t) => t.name);
+
+  assert.equal(names.includes('analyze_market'), true);
+  assert.equal(names.includes('render_chart'), true);
+  assert.equal(names.includes('custom_alias_scanner'), true);
+  assert.equal(names.includes('alt_toolkit_analyze_market'), true);
+  assert.equal(names.includes('alt_toolkit_render_chart'), true);
+
+  const renderChartTool = expanded.find((t) => t.name === 'render_chart');
+  assert.equal(renderChartTool?.pythonEntrypoint, 'render_chart');
+  assert.equal(renderChartTool?.parameters.properties.symbol?.type, 'string');
+});
+
+test('executePythonToolIsolated captures __event_emitter__ embeds and serializes direct Plotly Figure returns', async () => {
+  const embedAndFigureTool = `
+import plotly.graph_objects as go
+
+class Tools:
+    async def render_via_emitter(self, symbol: str = "SOLUSDT", __event_emitter__=None) -> str:
+        """Emit an HTML chart via OpenWebUI __event_emitter__."""
+        html = f"<!DOCTYPE html><html><head><title>{symbol} Live</title></head><body><svg width='200' height='60'><rect width='200' height='60' fill='#18181b'/></svg></body></html>"
+        if __event_emitter__:
+            await __event_emitter__({"type": "embeds", "data": {"embeds": [html]}})
+        return f"Chart generated for {symbol}"
+
+    def render_direct_figure(self, symbol: str = "SOLUSDT"):
+        """Return a Plotly Figure object directly."""
+        fig = go.Figure(data=[go.Scatter(x=[1, 2, 3], y=[50, 56.82, 61.15], name=symbol)])
+        fig.update_layout(title=f"{symbol} Direct Figure")
+        return fig
+`;
+
+  const emitterRes = (await executePythonToolIsolated({
+    source: embedAndFigureTool,
+    entrypoint: 'render_via_emitter',
+    args: { symbol: 'SOLUSDT' },
+  })) as Record<string, unknown>;
+
+  assert.equal(emitterRes._type, 'html_response');
+  assert.equal(emitterRes.message, 'Chart generated for SOLUSDT');
+  assert.equal(Array.isArray(emitterRes._embeds), true);
+  assert.equal((emitterRes._embeds as string[]).length, 1);
+  assert.match((emitterRes._embeds as string[])[0], /SOLUSDT Live/);
+  assert.match(String(emitterRes.html), /SOLUSDT Live/);
+
+  const figureRes = (await executePythonToolIsolated({
+    source: embedAndFigureTool,
+    entrypoint: 'render_direct_figure',
+    args: { symbol: 'SOLUSDT' },
+  })) as Record<string, unknown>;
+
+  assert.equal(figureRes._type, 'html_response');
+  assert.match(String(figureRes.html), /SOLUSDT Direct Figure/);
+  assert.match(String(figureRes.html), /Plotly\.newPlot/);
+});
+

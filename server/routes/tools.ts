@@ -11,11 +11,29 @@ import {
   inspectAndValidatePythonTool,
   MAX_PYTHON_SOURCE_LENGTH,
   normalizePythonSource,
+  parseAllOpenWebUIPythonToolMethods,
   parseOpenWebUIPythonTool,
 } from '../lib/pythonToolEngine.ts';
 import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
 import { requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { executeToolDefinition } from '../services/tools.ts';
+import type { ToolDefinitionRecord } from '../types.ts';
+
+function withPythonMethods(tool: ToolDefinitionRecord | null): ToolDefinitionRecord | null {
+  if (!tool) return null;
+  if (tool.kind !== 'python' || !tool.pythonCode?.trim()) {
+    return tool;
+  }
+  try {
+    const methods = parseAllOpenWebUIPythonToolMethods(tool.pythonCode);
+    return {
+      ...tool,
+      availableMethods: methods.length > 0 ? methods : undefined,
+    };
+  } catch {
+    return tool;
+  }
+}
 
 export const toolsRouter = Router();
 
@@ -83,7 +101,7 @@ const updateToolSchema = z.object({
 });
 
 toolsRouter.get('/', requireAuth(), (_req, res) => {
-  const tools = listAllTools();
+  const tools = listAllTools().map((t) => withPythonMethods(t)!);
   res.json({ tools });
 });
 
@@ -146,7 +164,7 @@ toolsRouter.post('/', requireAuth(), requireAdmin, async (req, res) => {
         parameters: inspected.parameters,
         enabled: parsed.data.enabled,
       });
-      res.status(201).json({ tool });
+      res.status(201).json({ tool: withPythonMethods(tool) });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to validate OpenWebUI Python tool.',
@@ -224,7 +242,7 @@ toolsRouter.patch('/:id', requireAuth(), requireAdmin, async (req, res) => {
           parameters: inspected.parameters,
           enabled: parsed.data.enabled,
         });
-        res.json({ tool: updated });
+        res.json({ tool: withPythonMethods(updated) });
         return;
       } catch (err) {
         res.status(400).json({
@@ -257,7 +275,7 @@ toolsRouter.patch('/:id', requireAuth(), requireAdmin, async (req, res) => {
       valves: parsed.data.valves,
       enabled: parsed.data.enabled,
     });
-    res.json({ tool: updated });
+    res.json({ tool: withPythonMethods(updated) });
     return;
   }
 
@@ -285,9 +303,18 @@ toolsRouter.post('/:id/execute', requireAuth('tools:execute'), async (req, res) 
     req.body && typeof req.body.args === 'object' && req.body.args !== null
       ? (req.body.args as Record<string, unknown>)
       : {};
+  const rawEntrypoint =
+    req.body && typeof req.body.entrypoint === 'string' ? req.body.entrypoint.trim() : '';
+  const overrideEntrypoint =
+    rawEntrypoint && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(rawEntrypoint) ? rawEntrypoint : '';
+
+  const effectiveTool: ToolDefinitionRecord =
+    tool.kind === 'python' && overrideEntrypoint
+      ? { ...tool, name: overrideEntrypoint, pythonEntrypoint: overrideEntrypoint }
+      : tool;
 
   const trace = await executeToolDefinition({
-    tool,
+    tool: effectiveTool,
     args,
     userId: req.auth!.user.id,
   });

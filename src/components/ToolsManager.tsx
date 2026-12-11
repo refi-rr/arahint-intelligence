@@ -1,7 +1,9 @@
 import React, { useRef, useState } from 'react';
 import { Code2, Pencil, Play, Plus, Trash2, Upload, Webhook, X } from 'lucide-react';
 import { api } from '../services/api';
-import type { PublicUser, ToolCallTrace, ToolDefinition } from '../types';
+import { ToolVisualEmbed } from './ToolVisualEmbed';
+import { extractToolVisualOutputs, summarizeToolResultForJson } from '../utils/toolRichOutput';
+import type { PublicUser, ToolCallTrace, ToolDefinition, ToolMethodMeta } from '../types';
 
 interface ToolsManagerProps {
   user: PublicUser;
@@ -40,24 +42,33 @@ const DEFAULT_PARAMS_TEMPLATE = JSON.stringify(
   2
 );
 
-function buildSampleArgs(tool: ToolDefinition | undefined): string {
+function buildSampleArgs(
+  tool: ToolDefinition | undefined,
+  methodOverride?: ToolMethodMeta
+): string {
   if (!tool) return '{}';
+  const targetName = methodOverride?.name || tool.name;
+  const schema = methodOverride?.parameters || tool.parameters;
   const sample: Record<string, unknown> = {};
-  for (const [k, prop] of Object.entries(tool.parameters.properties || {})) {
-    if (tool.name === 'analyze_numeric_series' && k === 'numbers') {
+  for (const [k, prop] of Object.entries(schema?.properties || {})) {
+    if (targetName === 'analyze_numeric_series' && k === 'numbers') {
       sample[k] = [12, 18, 25, 31, 44];
-    } else if (tool.name === 'analyze_numeric_series' && k === 'label') {
+    } else if (targetName === 'analyze_numeric_series' && k === 'label') {
       sample[k] = 'latency_ms';
-    } else if (tool.name === 'calculate_expression' && k === 'expression') {
+    } else if (targetName === 'calculate_expression' && k === 'expression') {
       sample[k] = '(128 * 4) + sqrt(144)';
-    } else if (tool.name === 'search_knowledge_base' && k === 'query') {
+    } else if (targetName === 'search_knowledge_base' && k === 'query') {
       sample[k] = 'OpenWebUI Python tools and tenant API';
-    } else if (tool.name === 'search_knowledge_base' && k === 'topK') {
+    } else if (targetName === 'search_knowledge_base' && k === 'topK') {
       sample[k] = 4;
-    } else if (tool.name === 'get_current_datetime' && k === 'timeZone') {
+    } else if (targetName === 'get_current_datetime' && k === 'timeZone') {
       sample[k] = 'Asia/Jakarta';
-    } else if (tool.name === 'format_and_validate_json' && k === 'jsonString') {
+    } else if (targetName === 'format_and_validate_json' && k === 'jsonString') {
       sample[k] = '{"service":"arahint","python_tools":true}';
+    } else if (k.toLowerCase() === 'symbol') {
+      sample[k] = 'BTCUSDT';
+    } else if (k.toLowerCase() === 'timeframe') {
+      sample[k] = '4h';
     } else if (prop.type === 'array') {
       sample[k] = [10, 20, 30];
     } else if (prop.type === 'number') {
@@ -76,7 +87,12 @@ function buildSampleArgs(tool: ToolDefinition | undefined): string {
 export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefreshTools }) => {
   const isAdmin = user.role === 'admin';
   const [selectedToolId, setSelectedToolId] = useState<string>(tools[0]?.id || '');
-  const [testArgsJson, setTestArgsJson] = useState(() => buildSampleArgs(tools[0]));
+  const [selectedMethodName, setSelectedMethodName] = useState<string>(
+    () => tools[0]?.availableMethods?.[0]?.name || tools[0]?.pythonEntrypoint || ''
+  );
+  const [testArgsJson, setTestArgsJson] = useState(() =>
+    buildSampleArgs(tools[0], tools[0]?.availableMethods?.[0])
+  );
   const [running, setRunning] = useState(false);
   const [lastTrace, setLastTrace] = useState<ToolCallTrace | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -115,12 +131,29 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
   const [paramsText, setParamsText] = useState(DEFAULT_PARAMS_TEMPLATE);
 
   const selectedTool = tools.find((t) => t.id === selectedToolId) || tools[0] || null;
+  const selectedToolMethods =
+    selectedTool?.kind === 'python' && Array.isArray(selectedTool.availableMethods)
+      ? selectedTool.availableMethods
+      : [];
+  const activeMethod =
+    selectedToolMethods.find((m) => m.name === selectedMethodName) || selectedToolMethods[0];
 
   const handleSelectTool = (tool: ToolDefinition) => {
+    const defaultMethod = tool.availableMethods?.[0];
     setSelectedToolId(tool.id);
+    setSelectedMethodName(defaultMethod?.name || tool.pythonEntrypoint || '');
     setLastTrace(null);
     setError(null);
-    setTestArgsJson(buildSampleArgs(tool));
+    setTestArgsJson(buildSampleArgs(tool, defaultMethod));
+  };
+
+  const handleSelectMethod = (methodName: string) => {
+    if (!selectedTool) return;
+    setSelectedMethodName(methodName);
+    setLastTrace(null);
+    setError(null);
+    const chosen = selectedToolMethods.find((m) => m.name === methodName);
+    setTestArgsJson(buildSampleArgs(selectedTool, chosen));
   };
 
   const handleToggleEnabled = async (tool: ToolDefinition) => {
@@ -159,7 +192,11 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
 
     setRunning(true);
     try {
-      const { trace } = await api.executeTool(selectedTool.id, parsedArgs);
+      const targetEntrypoint =
+        selectedTool.kind === 'python'
+          ? activeMethod?.name || selectedMethodName || undefined
+          : undefined;
+      const { trace } = await api.executeTool(selectedTool.id, parsedArgs, targetEntrypoint);
       setLastTrace(trace);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Execution failed.');
@@ -461,7 +498,11 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                     </p>
                     <p className="mt-1.5 text-[11px] text-slate-500 dark:text-zinc-500">
                       {tool.kind === 'python'
-                        ? `Python 3 (Tools.${tool.pythonEntrypoint || tool.name})`
+                        ? tool.availableMethods && tool.availableMethods.length > 1
+                          ? `Python 3 · ${tool.availableMethods.length} methods (${tool.availableMethods
+                              .map((m) => m.name)
+                              .join(', ')})`
+                          : `Python 3 (Tools.${tool.pythonEntrypoint || tool.name})`
                         : tool.kind === 'builtin'
                           ? 'Built-in Host Tool'
                           : `Webhook (${tool.webhookMethod})`}{' '}
@@ -540,6 +581,33 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                 )}
 
                 <form onSubmit={handleRunTool} className="space-y-3">
+                  {selectedTool.kind === 'python' && selectedToolMethods.length > 1 && (
+                    <div>
+                      <label
+                        htmlFor="tool-test-method"
+                        className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5"
+                      >
+                        Method in class Tools ({selectedToolMethods.length} methods exposed to AI models)
+                      </label>
+                      <select
+                        id="tool-test-method"
+                        value={activeMethod?.name || selectedMethodName}
+                        onChange={(e) => handleSelectMethod(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                      >
+                        {selectedToolMethods.map((m) => (
+                          <option key={m.name} value={m.name}>
+                            {m.name}()
+                          </option>
+                        ))}
+                      </select>
+                      {activeMethod?.description && (
+                        <p className="mt-1 text-[11px] text-slate-500 dark:text-zinc-400">
+                          {activeMethod.description}
+                        </p>
+                      )}
+                    </div>
+                  )}
                   <div>
                     <label
                       htmlFor="tool-args-json"
@@ -565,19 +633,28 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                   </button>
                 </form>
 
-                {lastTrace && (
-                  <div className="pt-3 border-t border-slate-200 dark:border-zinc-800 space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-slate-800 dark:text-zinc-200">
-                        Execution Result ({lastTrace.status})
-                      </span>
-                      <span className="font-mono tabular-nums text-slate-500 dark:text-zinc-400">
-                        {lastTrace.durationMs}ms
-                      </span>
-                    </div>
-                    <pre className="p-3 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 overflow-x-auto text-xs font-mono text-slate-800 dark:text-zinc-200">
-                      {JSON.stringify(lastTrace.result, null, 2)}
-                    </pre>
+                {lastTrace && (() => {
+                  const traceVisuals = extractToolVisualOutputs(lastTrace.result, lastTrace.name);
+                  const summarized =
+                    traceVisuals.length > 0
+                      ? summarizeToolResultForJson(lastTrace.result)
+                      : lastTrace.result;
+                  return (
+                    <div className="pt-3 border-t border-slate-200 dark:border-zinc-800 space-y-2.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-slate-800 dark:text-zinc-200">
+                          Execution Result ({lastTrace.status})
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                          {lastTrace.durationMs}ms
+                        </span>
+                      </div>
+                      {traceVisuals.length > 0 && (
+                        <ToolVisualEmbed visuals={traceVisuals} compact />
+                      )}
+                      <pre className="p-3 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 overflow-x-auto text-xs font-mono text-slate-800 dark:text-zinc-200">
+                        {JSON.stringify(summarized, null, 2)}
+                      </pre>
                     {lastTrace.status === 'error' && selectedTool.kind === 'python' && isAdmin && (
                       <div className="flex items-center justify-between gap-2 pt-1">
                         <span className="text-[11px] text-amber-700 dark:text-amber-400">
@@ -593,8 +670,9 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                         </button>
                       </div>
                     )}
-                  </div>
-                )}
+                    </div>
+                  );
+                })()}
               </div>
             ) : (
               <p className="text-xs text-slate-500">Select a tool to test it.</p>
@@ -718,7 +796,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                     htmlFor="py-tool-entrypoint"
                     className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
                   >
-                    Method Entrypoint in class Tools ({pyMethods.length} public methods found)
+                    Default Method Preview ({pyMethods.length} public methods found — all exposed to AI models)
                   </label>
                   <select
                     id="py-tool-entrypoint"
@@ -810,12 +888,18 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
               {pyInspectInfo && (
                 <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3.5 py-2 text-[11px] text-emerald-800 dark:text-emerald-300 space-y-0.5">
                   <p className="font-medium">
-                    Verified OpenWebUI script · Entrypoint:{' '}
+                    Verified OpenWebUI script · Primary:{' '}
                     <code className="font-mono">{pyInspectInfo.entrypoint}()</code>
                     {pyInspectInfo.hasValves ? ' · Valves ready' : ''}
                   </p>
+                  {pyMethods.length > 1 && (
+                    <p className="text-emerald-700 dark:text-emerald-400">
+                      All {pyMethods.length} methods exposed to AI models:{' '}
+                      <code className="font-mono">{pyMethods.join(', ')}</code>
+                    </p>
+                  )}
                   <p className="text-emerald-700 dark:text-emerald-400">
-                    Parameters:{' '}
+                    Parameters ({pyInspectInfo.entrypoint}):{' '}
                     {pyInspectInfo.paramNames.length > 0
                       ? pyInspectInfo.paramNames.join(', ')
                       : 'none'}

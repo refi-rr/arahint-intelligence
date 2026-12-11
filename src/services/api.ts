@@ -690,10 +690,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  executeTool: (id: string, args: Record<string, unknown>) =>
+  executeTool: (id: string, args: Record<string, unknown>, entrypoint?: string) =>
     request<{ trace: ToolCallTrace }>(`/api/tools/${encodeURIComponent(id)}/execute`, {
       method: 'POST',
-      body: JSON.stringify({ args }),
+      body: JSON.stringify(entrypoint ? { args, entrypoint } : { args }),
     }),
 
   deleteTool: (id: string) =>

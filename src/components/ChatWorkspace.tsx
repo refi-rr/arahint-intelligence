@@ -21,6 +21,8 @@ import {
   X,
 } from 'lucide-react';
 import { api, type ChatStreamHandlers } from '../services/api';
+import { ToolVisualEmbed } from './ToolVisualEmbed';
+import { extractToolVisualOutputs, summarizeToolResultForJson } from '../utils/toolRichOutput';
 import type {
   AccessibleModelEntry,
   ChatAttachment,
@@ -748,53 +750,60 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const renderToolTraces = (traces: ToolCallTrace[], prefixKey: string) => {
     if (!traces || traces.length === 0) return null;
     return (
-      <div className="mb-3 space-y-1.5">
+      <div className="mb-3 space-y-2.5">
         {traces.map((trace, i) => {
           const key = `${prefixKey}-${trace.id}-${i}`;
           const expanded = Boolean(expandedTraces[key]);
+          const visuals = extractToolVisualOutputs(trace.result, trace.name);
+          const displayResult = visuals.length > 0 ? summarizeToolResultForJson(trace.result) : trace.result;
           return (
-            <div
-              key={key}
-              className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/80 text-xs"
-            >
-              <button
-                type="button"
-                onClick={() => setExpandedTraces((p) => ({ ...p, [key]: !p[key] }))}
-                className="w-full flex items-center justify-between gap-3 px-3 py-2 text-left cursor-pointer hover:bg-slate-100 dark:hover:bg-zinc-800/70 rounded-lg"
-              >
-                <span className="flex items-center gap-2 font-mono text-slate-800 dark:text-zinc-200 truncate">
-                  {expanded ? (
-                    <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-500" />
-                  ) : (
-                    <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-500" />
-                  )}
-                  <Wrench className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
-                  <span className="truncate">{trace.name}</span>
-                </span>
-                <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400 shrink-0">
-                  {trace.status === 'success' ? 'Completed' : 'Error'} · {trace.durationMs}ms
-                </span>
-              </button>
-              {expanded && (
-                <div className="px-3 pb-3 pt-1 border-t border-slate-200/80 dark:border-zinc-800 grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
-                      Arguments
-                    </p>
-                    <pre className="p-2 rounded bg-white dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800 overflow-x-auto text-[11px] font-mono text-slate-800 dark:text-zinc-200">
-                      {JSON.stringify(trace.args, null, 2)}
-                    </pre>
+            <div key={key}>
+              <div className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/80 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setExpandedTraces((p) => ({ ...p, [key]: !p[key] }))}
+                  className="w-full flex items-center justify-between gap-3 px-3 py-2 text-left cursor-pointer hover:bg-slate-100 dark:hover:bg-zinc-800/70 rounded-lg"
+                >
+                  <span className="flex items-center gap-2 font-mono text-slate-800 dark:text-zinc-200 truncate">
+                    {expanded ? (
+                      <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+                    )}
+                    <Wrench className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+                    <span className="truncate">{trace.name}</span>
+                    {visuals.length > 0 && (
+                      <span className="text-[10px] font-sans font-medium text-indigo-600 dark:text-indigo-400 shrink-0">
+                        · Chart rendered
+                      </span>
+                    )}
+                  </span>
+                  <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400 shrink-0">
+                    {trace.status === 'success' ? 'Completed' : 'Error'} · {trace.durationMs}ms
+                  </span>
+                </button>
+                {expanded && (
+                  <div className="px-3 pb-3 pt-1 border-t border-slate-200/80 dark:border-zinc-800 grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
+                        Arguments
+                      </p>
+                      <pre className="p-2 rounded bg-white dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800 overflow-x-auto text-[11px] font-mono text-slate-800 dark:text-zinc-200">
+                        {JSON.stringify(trace.args, null, 2)}
+                      </pre>
+                    </div>
+                    <div>
+                      <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
+                        Output
+                      </p>
+                      <pre className="p-2 rounded bg-white dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800 overflow-x-auto text-[11px] font-mono text-slate-800 dark:text-zinc-200">
+                        {JSON.stringify(displayResult, null, 2)}
+                      </pre>
+                    </div>
                   </div>
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
-                      Output
-                    </p>
-                    <pre className="p-2 rounded bg-white dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800 overflow-x-auto text-[11px] font-mono text-slate-800 dark:text-zinc-200">
-                      {JSON.stringify(trace.result, null, 2)}
-                    </pre>
-                  </div>
-                </div>
-              )}
+                )}
+              </div>
+              {visuals.length > 0 && <ToolVisualEmbed visuals={visuals} />}
             </div>
           );
         })}
@@ -1173,25 +1182,39 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           </div>
                         )}
 
-                        {actionRes && (
-                          <div className="mt-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 p-3 text-xs space-y-1">
-                            <div className="flex items-center justify-between text-[11px] text-slate-500">
-                              <span className="font-semibold text-slate-800 dark:text-zinc-200">
-                                Action Output: {actionRes.fnName}
-                              </span>
-                              <span className="font-mono">{actionRes.durationMs}ms</span>
+                        {actionRes && (() => {
+                          const actionVisuals = actionRes.error
+                            ? []
+                            : extractToolVisualOutputs(actionRes.output, actionRes.fnName);
+                          const summarizedOutput =
+                            actionVisuals.length > 0
+                              ? summarizeToolResultForJson(actionRes.output)
+                              : actionRes.output;
+                          return (
+                            <div className="mt-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 p-3 text-xs space-y-2">
+                              <div className="flex items-center justify-between text-[11px] text-slate-500">
+                                <span className="font-semibold text-slate-800 dark:text-zinc-200">
+                                  Action Output: {actionRes.fnName}
+                                </span>
+                                <span className="font-mono">{actionRes.durationMs}ms</span>
+                              </div>
+                              {actionRes.error ? (
+                                <p className="text-red-600 dark:text-red-400">{actionRes.error}</p>
+                              ) : (
+                                <>
+                                  {actionVisuals.length > 0 && (
+                                    <ToolVisualEmbed visuals={actionVisuals} />
+                                  )}
+                                  <pre className="font-mono text-[11px] text-slate-800 dark:text-zinc-200 overflow-x-auto whitespace-pre-wrap">
+                                    {typeof summarizedOutput === 'string'
+                                      ? summarizedOutput
+                                      : JSON.stringify(summarizedOutput, null, 2)}
+                                  </pre>
+                                </>
+                              )}
                             </div>
-                            {actionRes.error ? (
-                              <p className="text-red-600 dark:text-red-400">{actionRes.error}</p>
-                            ) : (
-                              <pre className="font-mono text-[11px] text-slate-800 dark:text-zinc-200 overflow-x-auto whitespace-pre-wrap">
-                                {typeof actionRes.output === 'string'
-                                  ? actionRes.output
-                                  : JSON.stringify(actionRes.output, null, 2)}
-                              </pre>
-                            )}
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
                     )}
                   </article>
