@@ -115,6 +115,8 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT }}
+          timeout: 60s
+          command_timeout: 30m
           capture_stdout: true
           script: |
             set -euo pipefail
@@ -154,6 +156,8 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT }}
+          timeout: 60s
+          command_timeout: 20m
           script: |
             set -euo pipefail
             cd /opt/stacks/arahint-intelligence
@@ -187,6 +191,8 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT }}
+          timeout: 60s
+          command_timeout: 20m
           script: |
             set -euo pipefail
             cd /opt/stacks/arahint-intelligence
