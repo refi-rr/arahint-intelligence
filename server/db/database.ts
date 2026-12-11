@@ -1660,18 +1660,6 @@ export function getLatestChatJobForChat(chatId: string, userId: string): ChatJob
   return row ? mapChatJob(row) : null;
 }
 
-export function getLatestChatJobForChat(chatId: string, userId: string): ChatJobSnapshot | null {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT * FROM chat_jobs
-       WHERE chat_id = ? AND user_id = ?
-       ORDER BY started_at DESC LIMIT 1`
-    )
-    .get(chatId, userId) as Record<string, unknown> | undefined;
-  return row ? mapChatJob(row) : null;
-}
-
 export function listActiveChatJobsByUser(userId: string): ChatJobSnapshot[] {
   const db = getDb();
   const rows = db

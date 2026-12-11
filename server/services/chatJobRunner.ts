@@ -160,38 +160,6 @@ function formatReadableJobError(err: unknown): string {
   return raw;
 }
 
-export function getLatestFailedChatJobSnapshot(
-  chatId: string,
-  userId: string
-): ChatJobSnapshot | null {
-  const latest = getLatestChatJobForChat(chatId, userId);
-  if (latest && latest.status === 'failed') {
-    return latest;
-  }
-  return null;
-}
-
-function formatReadableJobError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : 'Model completion failed.';
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmed) as {
-        error?: { code?: number; message?: string; status?: string };
-        message?: string;
-      };
-      const nestedMsg = parsed.error?.message || parsed.message;
-      if (nestedMsg) {
-        const prefix = parsed.error?.code ? `Upstream model error (${parsed.error.code}): ` : '';
-        return `${prefix}${nestedMsg}`;
-      }
-    } catch {
-      // keep raw message
-    }
-  }
-  return raw;
-}
-
 export function attachChatJobStream(params: {
   jobId: string;
   chatId: string;
