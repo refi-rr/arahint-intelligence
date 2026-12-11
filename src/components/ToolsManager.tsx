@@ -570,10 +570,12 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
               </button>
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-              Paste any OpenWebUI Python <code className="font-mono">class Tools:</code> script
-              (including <code className="font-mono">Valves</code>, <code className="font-mono">pydantic</code>,{' '}
-              <code className="font-mono">typing</code>, <code className="font-mono">async def</code>,{' '}
-              <code className="font-mono">requests</code>/<code className="font-mono">httpx</code>, and{' '}
+              Paste or upload any OpenWebUI Python <code className="font-mono">class Tools:</code> script
+              (supports <code className="font-mono">Valves</code>, <code className="font-mono">pydantic</code>,{' '}
+              <code className="font-mono">fastapi.responses</code>, <code className="font-mono">plotly</code>,{' '}
+              <code className="font-mono">dnspython</code>, <code className="font-mono">yfinance</code>,{' '}
+              <code className="font-mono">async def</code>,{' '}
+              <code className="font-mono">requests</code>/<code className="font-mono">httpx</code>/<code className="font-mono">aiohttp</code>/<code className="font-mono">curl_cffi</code>, and{' '}
               <code className="font-mono">__user__</code>/<code className="font-mono">__event_emitter__</code>).
             </p>
 

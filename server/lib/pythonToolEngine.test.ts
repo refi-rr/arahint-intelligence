@@ -256,5 +256,147 @@ class Tools:
 `),
     /Restricted/
   );
+
+  assert.throws(
+    () =>
+      validatePythonToolSource(`
+class Tools:
+    def run(self):
+        return ().__class__.__subclasses__()
+`),
+    /Dunder/
+  );
 });
+
+const PLOTLY_TRADING_TOOL = `"""
+title: Market Data & TA Toolkit (v5.1 - Ultimate + Fixed Chart)
+author: Trading AI Assistant
+requirements: dnspython
+"""
+
+import asyncio
+import json
+import socket
+from pathlib import Path
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+from typing_extensions import TypedDict, Literal
+import urllib3
+import certifi
+import orjson
+import dns.resolver
+import dns.exception
+from fastapi.responses import HTMLResponse
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+from curl_cffi import requests as cf_requests
+import cloudscraper
+from tenacity import retry, stop_after_attempt
+from cachetools import TTLCache
+from tabulate import tabulate
+from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from nonexistent_type_only_pkg import DummyType
+
+urllib3.disable_warnings()
+_cache = TTLCache(maxsize=16, ttl=60)
+
+
+class Tools:
+    class Valves(BaseModel):
+        DEFAULT_EXCHANGE: str = Field(default="binance")
+        USE_DOH: bool = Field(default=True)
+
+    def __init__(self):
+        self.valves = self.Valves()
+
+    def _build_wrapper(self, chart_html: str) -> str:
+        template = """<!DOCTYPE html>
+<html>
+<body>
+{{CHART}}
+</body>
+</html>"""
+        return template.replace("{{CHART}}", chart_html)
+
+    @retry(stop=stop_after_attempt(2))
+    async def analyze_market(self, symbol: str = "BTCUSDT", prices: Sequence[float] = (100, 105, 110)) -> dict:
+        """Compute summary table and check DNS/SSRF/HTTP shims."""
+        table = tabulate([[symbol, min(prices), max(prices)]], headers=["Symbol", "Low", "High"])
+        exc_name = ValueError("demo").__class__.__name__
+        suffix = Path("report.html").suffix
+        dns_blocked = False
+        try:
+            dns.resolver.Resolver().resolve("localhost", "A")
+        except Exception as err:
+            dns_blocked = "Blocked" in str(err) or isinstance(err, dns.exception.DNSException)
+        cf_session = cf_requests.Session()
+        scraper = cloudscraper.create_scraper()
+        return {
+            "symbol": symbol,
+            "table": table,
+            "exc_name": exc_name,
+            "suffix": suffix,
+            "dns_blocked": dns_blocked,
+            "certifi": certifi.where(),
+            "orjson_ok": json.loads(orjson.dumps({"ok": True}))["ok"],
+            "has_sessions": hasattr(cf_session, "get") and hasattr(scraper, "get"),
+            "socket_timeout_type": socket.timeout.__name__,
+        }
+
+    def render_chart(self, symbol: str = "BTCUSDT") -> HTMLResponse:
+        """Render interactive Plotly chart via FastAPI HTMLResponse."""
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True)
+        fig.add_trace(
+            go.Candlestick(
+                x=["2026-01-01", "2026-01-02"],
+                open=[100, 104],
+                high=[106, 112],
+                low=[98, 103],
+                close=[104, 110],
+                name=symbol,
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_hline(y=105, line_dash="dash", annotation_text="Resistance", row=1, col=1)
+        fig.update_layout(title=f"{symbol} Chart")
+        html_out = self._build_wrapper(fig.to_html(full_html=False))
+        return HTMLResponse(content=html_out, headers={"Content-Disposition": "inline"})
+`;
+
+test('inspectAndValidatePythonTool and executePythonToolIsolated support FastAPI HTMLResponse, Plotly, dnspython, curl_cffi, typing_extensions, TYPE_CHECKING, and column-0 multiline strings', async () => {
+  const inspected = await inspectAndValidatePythonTool(PLOTLY_TRADING_TOOL);
+  assert.deepEqual(inspected.availableEntrypoints, ['analyze_market', 'render_chart']);
+  assert.equal(inspected.entrypoint, 'analyze_market');
+  assert.equal(inspected.hasValves, true);
+  assert.deepEqual(inspected.defaultValves, { DEFAULT_EXCHANGE: 'binance', USE_DOH: true });
+
+  const marketRes = (await executePythonToolIsolated({
+    source: PLOTLY_TRADING_TOOL,
+    entrypoint: 'analyze_market',
+    args: { symbol: 'BTCUSDT', prices: [95000, 97500, 99000] },
+  })) as Record<string, unknown>;
+
+  assert.equal(marketRes.symbol, 'BTCUSDT');
+  assert.equal(marketRes.exc_name, 'ValueError');
+  assert.equal(marketRes.suffix, '.html');
+  assert.equal(marketRes.dns_blocked, true);
+  assert.equal(marketRes.orjson_ok, true);
+  assert.equal(marketRes.has_sessions, true);
+  assert.match(String(marketRes.table), /BTCUSDT/);
+
+  const chartRes = (await executePythonToolIsolated({
+    source: PLOTLY_TRADING_TOOL,
+    entrypoint: 'render_chart',
+    args: { symbol: 'BTCUSDT' },
+  })) as Record<string, unknown>;
+
+  assert.equal(chartRes._type, 'html_response');
+  assert.equal(chartRes.status_code, 200);
+  assert.match(String(chartRes.html), /Plotly\.newPlot/);
+  assert.match(String(chartRes.html), /BTCUSDT Chart/);
+});
+
 

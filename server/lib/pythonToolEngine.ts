@@ -23,7 +23,7 @@ export function normalizePythonSource(source: string): string {
 const BLOCKED_PYTHON_RULES: Array<{ pattern: RegExp; reason: string }> = [
   {
     pattern:
-      /\b(?:import|from)\s+(?:subprocess|socket|shutil|ctypes|importlib|pty|pathlib|multiprocessing|signal|builtins|resource|fcntl|termios|pickle|marshal)\b/,
+      /\b(?:import|from)\s+(?:subprocess|shutil|ctypes|importlib|pty|multiprocessing|signal|builtins|resource|fcntl|termios|pickle|marshal)\b/,
     reason: 'Restricted low-level system module import is not permitted in Python tools.',
   },
   {
@@ -31,7 +31,7 @@ const BLOCKED_PYTHON_RULES: Array<{ pattern: RegExp; reason: string }> = [
     reason: 'Restricted builtin call (eval/exec/open/compile) is not permitted in Python tools.',
   },
   {
-    pattern: /__subclasses__|__builtins__|__class__|__mro__|__globals__|__code__|__closure__/,
+    pattern: /__subclasses__|__builtins__|__bases__|__mro__|__globals__|__code__|__closure__|__getattribute__/,
     reason: 'Dunder reflection attributes are blocked in Python tools.',
   },
 ];
@@ -283,12 +283,70 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
   }
 
   let methodIndent: number | null = null;
+  let activeTripleQuote: '"""' | "'''" | null = null;
   const methods: ExtractedMethod[] = [];
 
   for (let i = toolsClassLineIdx + 1; i < lines.length; i++) {
     const line = lines[i];
+
+    // Skip lines inside multiline triple-quoted strings (e.g. embedded Plotly HTML at column 0)
+    if (activeTripleQuote !== null) {
+      let scan = 0;
+      while (scan < line.length) {
+        if (line[scan] === '\\') {
+          scan += 2;
+          continue;
+        }
+        if (line.slice(scan, scan + 3) === activeTripleQuote) {
+          activeTripleQuote = null;
+          scan += 3;
+          break;
+        }
+        scan++;
+      }
+      continue;
+    }
+
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
+
+    // Check if this line opens an unclosed triple-quoted string before inspecting indentation breaks
+    const updateTripleQuoteState = (srcLine: string) => {
+      let idx = 0;
+      let inSingle: '"' | "'" | null = null;
+      while (idx < srcLine.length) {
+        const c = srcLine[idx];
+        if (c === '\\') {
+          idx += 2;
+          continue;
+        }
+        if (inSingle) {
+          if (c === inSingle) inSingle = null;
+          idx++;
+          continue;
+        }
+        if (activeTripleQuote) {
+          if (srcLine.slice(idx, idx + 3) === activeTripleQuote) {
+            activeTripleQuote = null;
+            idx += 3;
+            continue;
+          }
+          idx++;
+          continue;
+        }
+        if (c === '#') break;
+        const tri = srcLine.slice(idx, idx + 3);
+        if (tri === '"""' || tri === "'''") {
+          activeTripleQuote = tri;
+          idx += 3;
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          inSingle = c;
+        }
+        idx++;
+      }
+    };
 
     const indent = (line.match(/^([ \t]*)/)?.[1] || '').replace(/\t/g, '    ').length;
     if (indent <= toolsClassIndent) {
@@ -299,16 +357,21 @@ function extractToolsClassMethods(source: string): ExtractedMethod[] {
       if (/^(?:async\s+)?def\s+/.test(trimmed) || /^class\s+/.test(trimmed) || trimmed.startsWith('@')) {
         methodIndent = indent;
       } else {
+        updateTripleQuoteState(line);
         continue;
       }
     }
 
     if (indent !== methodIndent) {
+      updateTripleQuoteState(line);
       continue;
     }
 
     const defMatch = trimmed.match(/^(?:async\s+)?def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/);
-    if (!defMatch) continue;
+    if (!defMatch) {
+      updateTripleQuoteState(line);
+      continue;
+    }
 
     const methodName = defMatch[1];
     const openParenOffset = lineStarts[i] + line.indexOf('(');
@@ -485,11 +548,27 @@ const PYTHON_PREFLIGHT_VALIDATOR = `
 ${PYTHON_OPENWEBUI_SHIM}
 import ast
 
+_HARD_BLOCKED_MODS = {
+    "subprocess", "shutil", "ctypes", "importlib", "pty", "multiprocessing",
+    "signal", "builtins", "resource", "fcntl", "termios", "pickle", "marshal", "sqlite3"
+}
+
+def _is_type_checking_guard(test_node):
+    if isinstance(test_node, ast.Name) and test_node.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test_node, ast.Attribute) and test_node.attr == "TYPE_CHECKING":
+        return True
+    return False
+
 def _collect_required_imports(tree):
     missing = []
+    blocked = []
     def visit(node, in_try_import):
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            for child in node.orelse:
+                visit(child, in_try_import)
+            return
         if isinstance(node, ast.Try):
-            # Imports inside try/except (often fallback imports) shouldn't hard-fail static preflight
             handles_import_err = any(
                 h.type is None
                 or (isinstance(h.type, ast.Name) and h.type.id in ("ImportError", "ModuleNotFoundError", "Exception"))
@@ -508,21 +587,99 @@ def _collect_required_imports(tree):
             for alias in node.names:
                 mod = alias.name
                 root = mod.split(".")[0]
-                if mod not in _SAFE_MODULES and root not in _SAFE_MODULES:
+                if root in _HARD_BLOCKED_MODS:
+                    blocked.append((mod, node.lineno))
+                elif not _is_module_available(mod):
                     missing.append((mod, node.lineno))
         elif isinstance(node, ast.ImportFrom) and not in_try_import and node.module:
             mod = node.module
             root = mod.split(".")[0]
-            if mod not in _SAFE_MODULES and root not in _SAFE_MODULES:
+            if root in _HARD_BLOCKED_MODS:
+                blocked.append((mod, node.lineno))
+            elif not _is_module_available(mod):
                 missing.append((mod, node.lineno))
         for child in ast.iter_child_nodes(node):
             visit(child, in_try_import)
     visit(tree, False)
-    return missing
+    return blocked, missing
+
+def _map_ast_annotation_type(ann_node):
+    if ann_node is None:
+        return "string", ""
+    try:
+        raw = ast.unparse(ann_node)
+    except Exception:
+        raw = ""
+    low = raw.lower().strip()
+    if low.startswith("optional[") and low.endswith("]"):
+        low = low[9:-1].strip()
+    low = low.replace("| none", "").replace("none |", "").strip()
+    if low in ("int", "float", "number"):
+        return "number", raw
+    if low in ("bool", "boolean"):
+        return "boolean", raw
+    if low.startswith(("list", "sequence", "tuple", "set")) or low == "array":
+        return "array", raw
+    if low.startswith(("dict", "mapping")) or low == "object":
+        return "object", raw
+    return "string", raw
+
+def _extract_tools_ast_meta(tree, preferred_entrypoint):
+    tools_node = None
+    for n in tree.body:
+        if isinstance(n, ast.ClassDef) and n.name == "Tools":
+            tools_node = n
+            break
+    if tools_node is None:
+        return None
+    methods = [
+        item for item in tools_node.body
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_")
+    ]
+    if not methods:
+        return {"entrypoints": [], "hasValves": any(isinstance(i, ast.ClassDef) and "Valves" in i.name for i in tools_node.body)}
+    chosen = next((m for m in methods if preferred_entrypoint and m.name == preferred_entrypoint), methods[0])
+    doc = ast.get_docstring(chosen) or ""
+    summary = re.split(r"\\n\\s*(?::param\\b|:return\\b|Args:|Returns:|Raises:)", doc)[0]
+    summary = re.sub(r"\\s+", " ", summary).strip() or f"Execute Python tool {chosen.name}"
+
+    pos_args = list(chosen.args.posonlyargs) + list(chosen.args.args)
+    defaults = [None] * (len(pos_args) - len(chosen.args.defaults)) + list(chosen.args.defaults)
+    properties = {}
+    required = []
+
+    for arg_node, def_node in zip(pos_args, defaults):
+        name = arg_node.arg
+        if name == "self" or name.startswith("__"):
+            continue
+        json_type, raw_type = _map_ast_annotation_type(arg_node.annotation)
+        desc = f"Parameter {name}" + (f" ({raw_type})" if raw_type else "")
+        properties[name] = {"type": json_type, "description": desc[:240]}
+        if def_node is None:
+            required.append(name)
+
+    for arg_node, def_node in zip(chosen.args.kwonlyargs, chosen.args.kw_defaults):
+        name = arg_node.arg
+        if name.startswith("__"):
+            continue
+        json_type, raw_type = _map_ast_annotation_type(arg_node.annotation)
+        desc = f"Parameter {name}" + (f" ({raw_type})" if raw_type else "")
+        properties[name] = {"type": json_type, "description": desc[:240]}
+        if def_node is None:
+            required.append(name)
+
+    return {
+        "entrypoint": chosen.name,
+        "availableEntrypoints": [m.name for m in methods],
+        "description": summary[:320],
+        "parameters": {"type": "object", "properties": properties, "required": required},
+        "hasValves": any(isinstance(i, ast.ClassDef) and "Valves" in i.name for i in tools_node.body),
+    }
 
 def main():
-    payload = json.loads(sys.stdin.read() or "{}")
+    payload = json.loads(_host_sys.stdin.read() or "{}")
     source = payload["source"]
+    preferred = payload.get("preferredEntrypoint")
     try:
         compile(source, "<opendeck_python_tool>", "exec")
         tree = ast.parse(source)
@@ -533,13 +690,25 @@ def main():
             msg += f" (near '{line_hint[:80]}')"
         if "expected 'except' or 'finally'" in str(se.msg):
             msg += ". Check if your pasted script was truncated or has an unclosed try block."
-        sys.stdout.write(json.dumps({"ok": False, "error": msg}))
+        _host_sys.stdout.write(json.dumps({"ok": False, "error": msg}))
         return
 
-    missing = _collect_required_imports(tree)
+    blocked, missing = _collect_required_imports(tree)
+    if blocked:
+        mod_name, ln = blocked[0]
+        _host_sys.stdout.write(json.dumps({"ok": False, "error": f"Blocked import at line {ln}: Module '{mod_name}' is not permitted in the isolated Python sandbox."}))
+        return
     if missing:
         mod_name, ln = missing[0]
-        sys.stdout.write(json.dumps({"ok": False, "error": f"ImportError at line {ln}: Module '{mod_name}' is not available in the isolated Python sandbox."}))
+        _host_sys.stdout.write(json.dumps({"ok": False, "error": f"ImportError at line {ln}: Module '{mod_name}' is not available in the isolated Python sandbox."}))
+        return
+
+    ast_meta = _extract_tools_ast_meta(tree, preferred)
+    if ast_meta is None:
+        _host_sys.stdout.write(json.dumps({"ok": False, "error": "OpenWebUI Python tools must define a 'class Tools:' class."}))
+        return
+    if not ast_meta.get("availableEntrypoints"):
+        _host_sys.stdout.write(json.dumps({"ok": False, "error": "No public method found inside class Tools. Define at least one def my_tool(self, ...) or async def my_tool(self, ...) method."}))
         return
 
     env = _prepare_sandbox_namespace("__opendeck_tool_check__")
@@ -555,13 +724,13 @@ def main():
                 default_valves = dict(v.__dict__)
         except Exception:
             pass
-    sys.stdout.write(json.dumps({"ok": True, "defaultValves": default_valves}, default=str))
+    _host_sys.stdout.write(json.dumps({"ok": True, "defaultValves": default_valves, "meta": ast_meta}, default=str))
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+        _host_sys.stdout.write(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
 `;
 
 /**
@@ -573,72 +742,96 @@ export async function inspectAndValidatePythonTool(
   preferredEntrypoint?: string
 ): Promise<ParsedPythonTool> {
   const normalized = normalizePythonSource(source);
-  const parsed = parseOpenWebUIPythonTool(normalized, preferredEntrypoint);
+  validatePythonToolSource(normalized);
 
-  const checkResult = await new Promise<{ ok: boolean; error?: string; defaultValves?: Record<string, unknown> }>(
-    (resolve, reject) => {
-      const child = spawn('python3', ['-I', '-c', PYTHON_PREFLIGHT_VALIDATOR], {
-        shell: false,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          PATH: '/usr/bin:/bin:/usr/local/bin',
-          PYTHONDONTWRITEBYTECODE: '1',
-          PYTHONIOENCODING: 'utf-8',
-        },
-      });
+  let tsFallback: ParsedPythonTool | null = null;
+  try {
+    tsFallback = parseOpenWebUIPythonTool(normalized, preferredEntrypoint);
+  } catch {
+    // Allow AST preflight validator below to surface exact SyntaxError / ImportError or extract complex decorated methods
+  }
 
-      let stdout = '';
-      let stderr = '';
-      let settled = false;
+  const checkResult = await new Promise<{
+    ok: boolean;
+    error?: string;
+    defaultValves?: Record<string, unknown>;
+    meta?: ParsedPythonTool;
+  }>((resolve, reject) => {
+    const child = spawn('python3', ['-I', '-c', PYTHON_PREFLIGHT_VALIDATOR], {
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        PATH: '/usr/bin:/bin:/usr/local/bin',
+        PYTHONDONTWRITEBYTECODE: '1',
+        PYTHONIOENCODING: 'utf-8',
+      },
+    });
 
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          child.kill('SIGKILL');
-          reject(new Error('Python validation timed out.'));
-        }
-      }, 6000);
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
 
-      child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
-      });
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-      child.on('error', (err) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`Failed to run python3 validator: ${err.message}`));
-        }
-      });
-      child.on('close', () => {
-        if (settled) return;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill('SIGKILL');
+        reject(new Error('Python validation timed out.'));
+      }
+    }, 6000);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', (err) => {
+      if (!settled) {
         settled = true;
         clearTimeout(timer);
-        const trimmed = stdout.trim();
-        if (!trimmed) {
-          reject(new Error(stderr.trim() || 'Python validation produced no output.'));
-          return;
-        }
-        try {
-          resolve(JSON.parse(trimmed));
-        } catch {
-          reject(new Error(`Invalid validator output: ${trimmed.slice(0, 240)}`));
-        }
-      });
+        reject(new Error(`Failed to run python3 validator: ${err.message}`));
+      }
+    });
+    child.on('close', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const trimmed = stdout.trim();
+      if (!trimmed) {
+        reject(new Error(stderr.trim() || 'Python validation produced no output.'));
+        return;
+      }
+      try {
+        resolve(JSON.parse(trimmed));
+      } catch {
+        reject(new Error(`Invalid validator output: ${trimmed.slice(0, 240)}`));
+      }
+    });
 
-      child.stdin.write(JSON.stringify({ source: normalized }));
-      child.stdin.end();
-    }
-  );
+    child.stdin.write(JSON.stringify({ source: normalized, preferredEntrypoint }));
+    child.stdin.end();
+  });
 
   if (!checkResult.ok) {
     throw new Error(checkResult.error || 'Invalid OpenWebUI Python tool script.');
   }
 
+  const baseMeta = checkResult.meta || tsFallback;
+  if (!baseMeta) {
+    throw new Error('Could not extract Tools entrypoint metadata.');
+  }
+
   return {
-    ...parsed,
+    entrypoint: baseMeta.entrypoint,
+    availableEntrypoints: baseMeta.availableEntrypoints,
+    description: tsFallback?.description && tsFallback.description !== `Execute Python tool ${baseMeta.entrypoint}`
+      ? tsFallback.description
+      : baseMeta.description,
+    parameters:
+      tsFallback && Object.keys(tsFallback.parameters.properties).length >= Object.keys(baseMeta.parameters.properties).length
+        ? tsFallback.parameters
+        : baseMeta.parameters,
+    hasValves: baseMeta.hasValves,
     defaultValves: checkResult.defaultValves || {},
   };
 }
@@ -647,7 +840,7 @@ const PYTHON_SANDBOX_RUNNER = `
 ${PYTHON_OPENWEBUI_SHIM}
 
 def main():
-    payload = json.loads(sys.stdin.read() or "{}")
+    payload = json.loads(_host_sys.stdin.read() or "{}")
     source = payload["source"]
     entrypoint = payload["entrypoint"]
     args = payload.get("args") or {}
@@ -677,14 +870,14 @@ def main():
     if not callable(fn):
         raise ValueError(f"Method '{entrypoint}' not found on class Tools.")
 
-    result = _invoke_callable_openwebui(fn, args)
-    sys.stdout.write(json.dumps({"ok": True, "result": result, "logs": _TOOL_LOGS}, default=str))
+    result = _serialize_tool_result(_invoke_callable_openwebui(fn, args))
+    _host_sys.stdout.write(json.dumps({"ok": True, "result": result, "logs": _TOOL_LOGS}, default=str))
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}", "logs": _TOOL_LOGS}))
+        _host_sys.stdout.write(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}", "logs": _TOOL_LOGS}))
 `;
 
 /**
@@ -731,7 +924,7 @@ export async function executePythonToolIsolated(params: {
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8');
-      if (stdout.length > 512_000) {
+      if (stdout.length > 2_097_152) {
         child.kill('SIGKILL');
       }
     });

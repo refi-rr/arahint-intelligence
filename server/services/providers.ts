@@ -62,6 +62,41 @@ export function extractThinkBlocks(raw: string): { content: string; reasoning: s
   };
 }
 
+function compactToolResultForModel(result: unknown): unknown {
+  if (result && typeof result === 'object' && !Array.isArray(result)) {
+    const rec = result as Record<string, unknown>;
+    if ((rec._type === 'html_response' || rec._type === 'http_response') && typeof rec.html === 'string') {
+      const strippedText = rec.html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 6000);
+      return {
+        _type: rec._type,
+        status_code: rec.status_code,
+        media_type: rec.media_type,
+        html_length: rec.html.length,
+        text_summary: strippedText || 'Rendered interactive HTML chart/output.',
+      };
+    }
+  }
+  try {
+    const serialized = JSON.stringify(result);
+    if (serialized.length > 48000) {
+      return {
+        truncated: true,
+        originalLength: serialized.length,
+        preview: serialized.slice(0, 32000),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return result;
+}
+
 function resolveThinkingBudget(mp?: ModelParameters): number | undefined {
   if (!mp) return undefined;
   if (typeof mp.thinkingBudget === 'number' && mp.thinkingBudget >= 0) {
@@ -227,7 +262,7 @@ async function runGeminiCompletion(params: RunCompletionParams): Promise<RunComp
             functionResponse: {
               id: call.id,
               name: call.name || 'unknown',
-              response: { result: trace.result },
+              response: { result: compactToolResultForModel(trace.result) },
             },
           });
         }
@@ -439,7 +474,7 @@ async function runOpenAICompatibleCompletion(
         messages.push({
           role: 'tool',
           tool_call_id: tc.id,
-          content: JSON.stringify(trace.result),
+          content: JSON.stringify(compactToolResultForModel(trace.result)),
         });
       }
       continue;

@@ -18,7 +18,7 @@ export interface ParsedPythonFunctionMeta {
 const BLOCKED_FUNCTION_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   {
     pattern:
-      /\b(?:import|from)\s+(?:subprocess|socket|shutil|ctypes|importlib|pty|pathlib|multiprocessing|signal|builtins|resource|fcntl|termios|pickle|marshal)\b/,
+      /\b(?:import|from)\s+(?:subprocess|shutil|ctypes|importlib|pty|multiprocessing|signal|builtins|resource|fcntl|termios|pickle|marshal)\b/,
     reason: 'Restricted low-level system module import is not permitted in Python functions.',
   },
   {
@@ -26,7 +26,7 @@ const BLOCKED_FUNCTION_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
     reason: 'Restricted builtin call is not permitted in Python functions.',
   },
   {
-    pattern: /__subclasses__|__builtins__|__class__|__mro__|__globals__|__code__|__closure__/,
+    pattern: /__subclasses__|__builtins__|__bases__|__mro__|__globals__|__code__|__closure__|__getattribute__/,
     reason: 'Dunder reflection attributes are blocked in Python functions.',
   },
 ];
@@ -115,7 +115,7 @@ const FUNCTION_RUNNER_SCRIPT = `
 ${PYTHON_OPENWEBUI_SHIM}
 
 def main():
-    payload = json.loads(sys.stdin.read() or "{}")
+    payload = json.loads(_host_sys.stdin.read() or "{}")
     source = payload["source"]
     class_name = payload["className"]
     method_name = payload["methodName"]
@@ -150,7 +150,7 @@ def main():
 
     fn = getattr(instance, method_name, None)
     if fn is None:
-        sys.stdout.write(json.dumps({"ok": True, "skipped": True, "result": body}, default=str))
+        _host_sys.stdout.write(json.dumps({"ok": True, "skipped": True, "result": body}, default=str))
         return
 
     sig = inspect.signature(fn)
@@ -186,12 +186,12 @@ def main():
     elif inspect.isgenerator(result):
         result = "".join(str(chunk) for chunk in result)
 
-    sys.stdout.write(json.dumps({"ok": True, "skipped": False, "result": result, "logs": _TOOL_LOGS}, default=str))
+    _host_sys.stdout.write(json.dumps({"ok": True, "skipped": False, "result": result, "logs": _TOOL_LOGS}, default=str))
 
 try:
     main()
 except Exception as e:
-    sys.stdout.write(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}", "logs": _TOOL_LOGS}))
+    _host_sys.stdout.write(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}", "logs": _TOOL_LOGS}))
 `;
 
 export async function executePythonFunctionIsolated(params: {

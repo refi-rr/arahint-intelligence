@@ -1,26 +1,46 @@
 /**
- * Shared Python 3 sandbox bootstrap with OpenWebUI-compatible shims:
- * - __future__, warnings, logging, dataclasses, enum, abc, zoneinfo, concurrent.futures, etc.
- * - pydantic (BaseModel, Field, validator, field_validator, model_validator, ConfigDict)
- * - requests / httpx / aiohttp / urllib.request (with strict SSRF IP/metadata blocking)
- * - safe os shim (os.environ={} empty, os.getenv returns default, no host env/fs)
- * - safe stdlib allowlist + optional pre-installed numpy/pandas/bs4/dateutil/pytz + print capture + async def support
+ * Shared Python 3 sandbox bootstrap with comprehensive OpenWebUI-compatible shims:
+ * - Safe Python stdlib + dynamic submodule resolution for approved roots
+ * - __future__, warnings, logging, dataclasses, enum, abc, zoneinfo, collections.abc, typing_extensions
+ * - pydantic / pydantic.v1 / pydantic_settings (BaseModel, Field, validator, field_validator, model_validator, ConfigDict)
+ * - fastapi / fastapi.responses / starlette.responses (HTMLResponse, JSONResponse, PlainTextResponse, etc.)
+ * - SSRF-safe HTTP clients: requests, httpx, aiohttp, curl_cffi.requests, cloudscraper, urllib3, urllib.request
+ * - SSRF-safe dns.resolver (real dnspython if installed, or HTTPS DoH + getaddrinfo fallback)
+ * - plotly (real if installed, or full interactive HTML/JSON Plotly shim)
+ * - yfinance (real if installed, or Yahoo Finance v8 JSON API shim over SSRF-safe HTTP)
+ * - tenacity, cachetools, tabulate, orjson, ujson, open_webui, certifi, dotenv
+ * - Safe os / sys / pathlib / socket / platform shims (no host env secrets, no raw FS, no raw socket SSRF)
  */
 export const PYTHON_OPENWEBUI_SHIM = `
-import __future__, sys, json, inspect, asyncio, math, statistics, re, datetime, decimal, fractions
-import collections, itertools, functools, string, textwrap, hashlib, hmac, base64
-import time, uuid, random, csv, io, html, copy, traceback, ipaddress, socket
-import warnings, logging, dataclasses, enum, abc, contextlib, bisect, heapq, queue, array, pprint
+import __future__, sys as _host_sys, json, inspect, asyncio, math, statistics, re, datetime, decimal, fractions
+import collections, collections.abc, itertools, functools, string, textwrap, hashlib, hmac, base64, binascii
+import time, uuid, random, csv, io, html, copy, traceback, ipaddress, socket as _host_socket
+import warnings, logging, dataclasses, enum, abc, contextlib, contextvars, bisect, heapq, queue, array, pprint
 import secrets, ssl, zlib, gzip, bz2, lzma, numbers, operator, codecs, unicodedata, struct, calendar
-import difflib, cmath, weakref, threading, graphlib, mimetypes
+import difflib, cmath, weakref, threading, graphlib, mimetypes, ast, configparser, fnmatch, shlex, colorsys, errno, stat
+import importlib, importlib.util
 import html.parser as _html_parser
+import html.entities as _html_entities
 import email as _email
 import email.utils as _email_utils
+import email.mime as _email_mime
+import email.mime.text as _email_mime_text
+import email.mime.multipart as _email_mime_multipart
 import concurrent.futures as _concurrent_futures
-import urllib.parse, urllib.request, urllib.error, http, http.client
+import urllib.parse, urllib.request, urllib.error, urllib.robotparser
+import http, http.client, http.cookies, http.cookiejar
 import xml.etree.ElementTree as _et
+import xml.dom as _xml_dom
+import xml.dom.minidom as _xml_dom_minidom
 import typing
 import types as _types
+
+_real_import = __import__
+
+try:
+    import tomllib as _tomllib
+except Exception:
+    _tomllib = None
 
 try:
     import zoneinfo as _zoneinfo
@@ -28,17 +48,55 @@ except Exception:
     _zoneinfo = None
 
 _OPTIONAL_LIBS = {}
-for _opt_name in ("numpy", "pandas", "bs4", "dateutil", "pytz"):
+for _opt_name in (
+    "numpy",
+    "pandas",
+    "scipy",
+    "bs4",
+    "lxml",
+    "dateutil",
+    "pytz",
+    "yaml",
+    "jinja2",
+    "tabulate",
+    "markdown",
+    "cachetools",
+    "tenacity",
+    "openpyxl",
+    "regex",
+    "cryptography",
+    "jwt",
+    "typing_extensions",
+    "urllib3",
+    "dns",
+    "plotly",
+    "matplotlib",
+    "yfinance",
+    "orjson",
+    "ujson",
+):
     try:
-        _OPTIONAL_LIBS[_opt_name] = __import__(_opt_name)
+        _OPTIONAL_LIBS[_opt_name] = _real_import(_opt_name)
     except Exception:
         pass
-if "dateutil" in _OPTIONAL_LIBS:
+
+for _sub_name in (
+    "dateutil.parser",
+    "dateutil.tz",
+    "dateutil.relativedelta",
+    "dns.resolver",
+    "dns.exception",
+    "dns.rdatatype",
+    "plotly.graph_objects",
+    "plotly.express",
+    "plotly.subplots",
+    "plotly.io",
+    "matplotlib.pyplot",
+    "lxml.etree",
+    "lxml.html",
+):
     try:
-        import dateutil.parser as _dateutil_parser
-        import dateutil.tz as _dateutil_tz
-        _OPTIONAL_LIBS["dateutil.parser"] = _dateutil_parser
-        _OPTIONAL_LIBS["dateutil.tz"] = _dateutil_tz
+        _OPTIONAL_LIBS[_sub_name] = importlib.import_module(_sub_name)
     except Exception:
         pass
 
@@ -77,16 +135,17 @@ def _validate_safe_outbound_url(raw_url):
         if "Blocked" in str(ve):
             raise
         try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+            infos = _host_socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=_host_socket.IPPROTO_TCP)
             for info in infos:
                 addr = info[4][0].split("%")[0]
                 ip_obj = ipaddress.ip_address(addr)
                 if _is_blocked_ip(ip_obj):
                     raise ValueError(f"Blocked internal IP resolution for '{host}'.")
-        except socket.gaierror:
+        except _host_socket.gaierror:
             pass
     return parsed.geturl()
 
+# --- Pydantic shim (supports v1 & v2 patterns cleanly) ---
 class _FieldInfo:
     def __init__(self, default=None, default_factory=None, description="", **kwargs):
         self.default = default
@@ -127,13 +186,13 @@ class _BaseModel:
             if not hasattr(self, k):
                 setattr(self, k, v)
 
-    def model_dump(self):
+    def model_dump(self, **kwargs):
         return {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
 
-    def dict(self):
+    def dict(self, **kwargs):
         return self.model_dump()
 
-    def model_dump_json(self):
+    def model_dump_json(self, **kwargs):
         return json.dumps(self.model_dump(), default=str)
 
 _pydantic_mod = _types.ModuleType("pydantic")
@@ -148,7 +207,22 @@ _pydantic_mod.ConfigDict = lambda **kw: kw
 _pydantic_mod.SecretStr = str
 _pydantic_mod.AnyHttpUrl = str
 _pydantic_mod.HttpUrl = str
+_pydantic_mod.ValidationError = ValueError
 
+_pydantic_v1_mod = _types.ModuleType("pydantic.v1")
+_pydantic_v1_mod.BaseModel = _BaseModel
+_pydantic_v1_mod.BaseSettings = _BaseModel
+_pydantic_v1_mod.Field = _pydantic_field
+_pydantic_v1_mod.validator = _pydantic_mod.validator
+_pydantic_v1_mod.root_validator = _pydantic_mod.root_validator
+_pydantic_v1_mod.SecretStr = str
+_pydantic_mod.v1 = _pydantic_v1_mod
+
+_pydantic_settings_mod = _types.ModuleType("pydantic_settings")
+_pydantic_settings_mod.BaseSettings = _BaseModel
+_pydantic_settings_mod.SettingsConfigDict = lambda **kw: kw
+
+# --- HTTP clients (requests, httpx, aiohttp, curl_cffi, cloudscraper, urllib3) ---
 def _normalize_timeout(timeout_val, default=8.0):
     if timeout_val is None:
         return default
@@ -164,7 +238,7 @@ def _normalize_timeout(timeout_val, default=8.0):
             val = float(timeout_val)
         except Exception:
             val = default
-    return min(12.0, max(1.0, val))
+    return min(15.0, max(1.0, val))
 
 class _HttpResponse:
     def __init__(self, status_code, headers, body_bytes, url):
@@ -207,7 +281,7 @@ def _http_request(method, url, params=None, headers=None, json_body=None, data=N
                     existing_qs[str(k)] = [str(v)]
         new_query = urllib.parse.urlencode(existing_qs, doseq=True)
         safe_url = urllib.parse.urlunparse(parsed._replace(query=new_query))
-    req_headers = {"User-Agent": "Arahint-OpenWebUI-Sandbox/1.0"}
+    req_headers = {"User-Agent": "Mozilla/5.0 (compatible; Arahint-OpenWebUI-Sandbox/1.0)"}
     if headers:
         req_headers.update({str(k): str(v) for k, v in dict(headers).items()})
     if "json" in kwargs and json_body is None:
@@ -242,16 +316,19 @@ _requests_mod.put = lambda url, data=None, json=None, **kw: _http_request("PUT",
 _requests_mod.patch = lambda url, data=None, json=None, **kw: _http_request("PATCH", url, data=data, json_body=json, **kw)
 _requests_mod.delete = lambda url, **kw: _http_request("DELETE", url, **kw)
 _requests_mod.head = lambda url, **kw: _http_request("HEAD", url, **kw)
+_requests_mod.Response = _HttpResponse
 _requests_mod.RequestException = Exception
 _requests_mod.HTTPError = RuntimeError
 _requests_mod.Timeout = TimeoutError
 _requests_mod.ConnectionError = ConnectionError
+
 class _Session:
     def __init__(self, headers=None, timeout=8, **kwargs):
         self.headers = dict(headers) if headers else {}
         self.timeout = timeout
         self.verify = True
         self.cookies = {}
+        self.proxies = {}
     def request(self, method, url, **kw):
         merged = dict(self.headers)
         if kw.get("headers"):
@@ -272,12 +349,27 @@ class _Session:
     def __exit__(self, *args): return False
 _requests_mod.Session = _Session
 
+_requests_exceptions_mod = _types.ModuleType("requests.exceptions")
+_requests_exceptions_mod.RequestException = Exception
+_requests_exceptions_mod.HTTPError = RuntimeError
+_requests_exceptions_mod.Timeout = TimeoutError
+_requests_exceptions_mod.ConnectionError = ConnectionError
+_requests_mod.exceptions = _requests_exceptions_mod
+
+class _HTTPAdapter:
+    def __init__(self, *args, **kwargs):
+        pass
+_requests_adapters_mod = _types.ModuleType("requests.adapters")
+_requests_adapters_mod.HTTPAdapter = _HTTPAdapter
+_requests_mod.adapters = _requests_adapters_mod
+
 _httpx_mod = _types.ModuleType("httpx")
 _httpx_mod.get = _requests_mod.get
 _httpx_mod.post = _requests_mod.post
 _httpx_mod.put = _requests_mod.put
 _httpx_mod.patch = _requests_mod.patch
 _httpx_mod.delete = _requests_mod.delete
+_httpx_mod.head = _requests_mod.head
 _httpx_mod.request = _http_request
 _httpx_mod.Client = _Session
 _httpx_mod.Response = _HttpResponse
@@ -300,12 +392,31 @@ class _AsyncClient(_Session):
     async def put(self, url, **kw): return await self.request("PUT", url, **kw)
     async def patch(self, url, **kw): return await self.request("PATCH", url, **kw)
     async def delete(self, url, **kw): return await self.request("DELETE", url, **kw)
+    async def head(self, url, **kw): return await self.request("HEAD", url, **kw)
     async def aclose(self): return None
     async def __aenter__(self): return self
     async def __aexit__(self, *args): return False
 _httpx_mod.AsyncClient = _AsyncClient
 
-# SSRF-safe aiohttp shim supporting both "async with session.get(...) as resp" and "await session.get(...)"
+# SSRF-safe curl_cffi & cloudscraper shims
+_curl_cffi_req_mod = _types.ModuleType("curl_cffi.requests")
+_curl_cffi_req_mod.get = _requests_mod.get
+_curl_cffi_req_mod.post = _requests_mod.post
+_curl_cffi_req_mod.put = _requests_mod.put
+_curl_cffi_req_mod.delete = _requests_mod.delete
+_curl_cffi_req_mod.head = _requests_mod.head
+_curl_cffi_req_mod.request = _http_request
+_curl_cffi_req_mod.Session = _Session
+_curl_cffi_req_mod.AsyncSession = _AsyncClient
+_curl_cffi_req_mod.Response = _HttpResponse
+_curl_cffi_mod = _types.ModuleType("curl_cffi")
+_curl_cffi_mod.requests = _curl_cffi_req_mod
+
+_cloudscraper_mod = _types.ModuleType("cloudscraper")
+_cloudscraper_mod.create_scraper = lambda *args, **kwargs: _Session()
+_cloudscraper_mod.CloudScraper = _Session
+
+# SSRF-safe aiohttp shim
 class _AiohttpResponse:
     def __init__(self, sync_resp):
         self._resp = sync_resp
@@ -403,12 +514,563 @@ _aiohttp_mod.ClientResponseError = RuntimeError
 _aiohttp_mod.ClientConnectorError = ConnectionError
 _aiohttp_mod.ServerTimeoutError = TimeoutError
 
-# Safe os shim: never exposes host env secrets or filesystem
+# --- urllib3 fallback shim (when real urllib3 isn't installed) ---
+if "urllib3" not in _OPTIONAL_LIBS:
+    class _Urllib3Retry:
+        def __init__(self, *args, **kwargs):
+            pass
+    class _Urllib3PoolManager:
+        def __init__(self, *args, **kwargs):
+            pass
+        def request(self, method, url, fields=None, headers=None, body=None, timeout=8.0, **kw):
+            return _http_request(method, url, params=fields, headers=headers, data=body, timeout=timeout)
+    _urllib3_exceptions = _types.ModuleType("urllib3.exceptions")
+    _urllib3_exceptions.InsecureRequestWarning = UserWarning
+    _urllib3_util_retry = _types.ModuleType("urllib3.util.retry")
+    _urllib3_util_retry.Retry = _Urllib3Retry
+    _urllib3_util = _types.ModuleType("urllib3.util")
+    _urllib3_util.retry = _urllib3_util_retry
+    _urllib3_mod = _types.ModuleType("urllib3")
+    _urllib3_mod.PoolManager = _Urllib3PoolManager
+    _urllib3_mod.disable_warnings = lambda *a, **kw: None
+    _urllib3_mod.exceptions = _urllib3_exceptions
+    _urllib3_mod.util = _urllib3_util
+    _urllib3_mod.Retry = _Urllib3Retry
+    _OPTIONAL_LIBS["urllib3"] = _urllib3_mod
+    _OPTIONAL_LIBS["urllib3.exceptions"] = _urllib3_exceptions
+    _OPTIONAL_LIBS["urllib3.util"] = _urllib3_util
+    _OPTIONAL_LIBS["urllib3.util.retry"] = _urllib3_util_retry
+
+# --- FastAPI & Starlette response/dependency shims ---
+class _FastapiResponse:
+    def __init__(self, content="", status_code=200, headers=None, media_type=None, **kwargs):
+        self.content = content
+        self.body = content.encode("utf-8") if isinstance(content, str) else (content if isinstance(content, bytes) else json.dumps(content, default=str).encode("utf-8"))
+        self.status_code = int(status_code or 200)
+        self.headers = dict(headers) if headers else {}
+        self.media_type = media_type or "text/plain"
+
+    def __str__(self):
+        return self.content if isinstance(self.content, str) else self.body.decode("utf-8", errors="replace")
+
+class _HTMLResponse(_FastapiResponse):
+    def __init__(self, content="", status_code=200, headers=None, media_type="text/html", **kwargs):
+        super().__init__(content=content, status_code=status_code, headers=headers, media_type=media_type or "text/html", **kwargs)
+
+class _JSONResponse(_FastapiResponse):
+    def __init__(self, content=None, status_code=200, headers=None, media_type="application/json", **kwargs):
+        super().__init__(content=content, status_code=status_code, headers=headers, media_type=media_type or "application/json", **kwargs)
+
+class _PlainTextResponse(_FastapiResponse):
+    def __init__(self, content="", status_code=200, headers=None, media_type="text/plain", **kwargs):
+        super().__init__(content=content, status_code=status_code, headers=headers, media_type=media_type or "text/plain", **kwargs)
+
+class _RedirectResponse(_FastapiResponse):
+    def __init__(self, url="", status_code=307, headers=None, **kwargs):
+        hdrs = dict(headers) if headers else {}
+        hdrs["Location"] = str(url)
+        super().__init__(content="", status_code=status_code, headers=hdrs, media_type="text/plain", **kwargs)
+
+class _StreamingResponse(_FastapiResponse):
+    def __init__(self, content=None, status_code=200, headers=None, media_type="application/octet-stream", **kwargs):
+        text_val = ""
+        if isinstance(content, (str, bytes)):
+            text_val = content
+        elif content is not None:
+            try:
+                text_val = "".join(str(x) for x in content)
+            except Exception:
+                text_val = str(content)
+        super().__init__(content=text_val, status_code=status_code, headers=headers, media_type=media_type, **kwargs)
+
+class _HTTPException(Exception):
+    def __init__(self, status_code=400, detail="Error", headers=None):
+        super().__init__(str(detail))
+        self.status_code = status_code
+        self.detail = detail
+        self.headers = headers
+
+class _FastAPIApp:
+    def __init__(self, *args, **kwargs):
+        pass
+    def _noop_route(self, *args, **kwargs):
+        return lambda fn: fn
+    get = post = put = delete = patch = middleware = on_event = _noop_route
+
+_starlette_responses_mod = _types.ModuleType("starlette.responses")
+_starlette_responses_mod.Response = _FastapiResponse
+_starlette_responses_mod.HTMLResponse = _HTMLResponse
+_starlette_responses_mod.JSONResponse = _JSONResponse
+_starlette_responses_mod.PlainTextResponse = _PlainTextResponse
+_starlette_responses_mod.RedirectResponse = _RedirectResponse
+_starlette_responses_mod.StreamingResponse = _StreamingResponse
+
+_starlette_status_mod = _types.ModuleType("starlette.status")
+for _code, _cname in [
+    (200, "HTTP_200_OK"), (201, "HTTP_201_CREATED"), (204, "HTTP_204_NO_CONTENT"),
+    (302, "HTTP_302_FOUND"), (307, "HTTP_307_TEMPORARY_REDIRECT"),
+    (400, "HTTP_400_BAD_REQUEST"), (401, "HTTP_401_UNAUTHORIZED"),
+    (403, "HTTP_403_FORBIDDEN"), (404, "HTTP_404_NOT_FOUND"),
+    (422, "HTTP_422_UNPROCESSABLE_ENTITY"), (429, "HTTP_429_TOO_MANY_REQUESTS"),
+    (500, "HTTP_500_INTERNAL_SERVER_ERROR"), (502, "HTTP_502_BAD_GATEWAY"), (503, "HTTP_503_SERVICE_UNAVAILABLE"),
+]:
+    setattr(_starlette_status_mod, _cname, _code)
+
+_starlette_mod = _types.ModuleType("starlette")
+_starlette_mod.responses = _starlette_responses_mod
+_starlette_mod.status = _starlette_status_mod
+
+_fastapi_responses_mod = _types.ModuleType("fastapi.responses")
+_fastapi_responses_mod.Response = _FastapiResponse
+_fastapi_responses_mod.HTMLResponse = _HTMLResponse
+_fastapi_responses_mod.JSONResponse = _JSONResponse
+_fastapi_responses_mod.PlainTextResponse = _PlainTextResponse
+_fastapi_responses_mod.RedirectResponse = _RedirectResponse
+_fastapi_responses_mod.StreamingResponse = _StreamingResponse
+
+_fastapi_encoders_mod = _types.ModuleType("fastapi.encoders")
+_fastapi_encoders_mod.jsonable_encoder = lambda obj, **kw: json.loads(json.dumps(obj, default=lambda o: o.model_dump() if hasattr(o, "model_dump") else str(o)))
+
+_fastapi_mod = _types.ModuleType("fastapi")
+_fastapi_mod.FastAPI = _FastAPIApp
+_fastapi_mod.APIRouter = _FastAPIApp
+_fastapi_mod.Request = object
+_fastapi_mod.Response = _FastapiResponse
+_fastapi_mod.HTTPException = _HTTPException
+_fastapi_mod.Query = lambda default=None, **kw: default
+_fastapi_mod.Body = lambda default=None, **kw: default
+_fastapi_mod.Header = lambda default=None, **kw: default
+_fastapi_mod.Cookie = lambda default=None, **kw: default
+_fastapi_mod.Form = lambda default=None, **kw: default
+_fastapi_mod.File = lambda default=None, **kw: default
+_fastapi_mod.UploadFile = object
+_fastapi_mod.Depends = lambda dep=None: dep
+_fastapi_mod.BackgroundTasks = object
+_fastapi_mod.status = _starlette_status_mod
+_fastapi_mod.responses = _fastapi_responses_mod
+_fastapi_mod.encoders = _fastapi_encoders_mod
+
+# --- OpenWebUI internal helper shim ---
+_owui_misc_mod = _types.ModuleType("open_webui.utils.misc")
+def _get_last_user_message(messages):
+    if not isinstance(messages, list):
+        return None
+    for m in reversed(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content", "")
+            return c if isinstance(c, str) else json.dumps(c)
+    return None
+_owui_misc_mod.get_last_user_message = _get_last_user_message
+_owui_misc_mod.get_messages_content = lambda msgs: "\\n".join(str(m.get("content", "")) for m in (msgs or []) if isinstance(m, dict))
+_owui_utils_mod = _types.ModuleType("open_webui.utils")
+_owui_utils_mod.misc = _owui_misc_mod
+_owui_env_mod = _types.ModuleType("open_webui.env")
+_owui_env_mod.SRC_LOG_LEVELS = {"MAIN": "INFO", "MODELS": "INFO", "TOOLS": "INFO"}
+_owui_mod = _types.ModuleType("open_webui")
+_owui_mod.env = _owui_env_mod
+_owui_mod.utils = _owui_utils_mod
+
+# --- SSRF-safe dnspython fallback shim (when real dnspython isn't installed) ---
+if "dns" not in _OPTIONAL_LIBS:
+    _dns_exception_mod = _types.ModuleType("dns.exception")
+    class _DNSException(Exception): pass
+    class _NXDOMAIN(_DNSException): pass
+    class _Timeout(_DNSException): pass
+    class _NoAnswer(_DNSException): pass
+    class _NoNameservers(_DNSException): pass
+    _dns_exception_mod.DNSException = _DNSException
+    _dns_exception_mod.Timeout = _Timeout
+
+    class _DnsAnswerItem:
+        def __init__(self, addr):
+            self.address = str(addr)
+            self._txt = str(addr)
+        def to_text(self):
+            return self._txt
+        def __str__(self):
+            return self._txt
+
+    class _DnsAnswer(list):
+        def __init__(self, items, qname="", rdtype="A"):
+            super().__init__(items)
+            self.qname = qname
+            self.rdtype = rdtype
+            self.rrset = self
+
+    class _DnsResolver:
+        def __init__(self, configure=True):
+            self.nameservers = ["1.1.1.1", "8.8.8.8"]
+            self.timeout = 4.0
+            self.lifetime = 6.0
+
+        def resolve(self, qname, rdtype="A", **kwargs):
+            host = str(qname).strip().rstrip(".")
+            if not host or host in ("localhost", "0.0.0.0", "metadata.google.internal") or host.endswith(".localhost") or host.endswith(".local"):
+                raise _NXDOMAIN(f"Blocked internal hostname '{host}'")
+            rtype_str = str(rdtype).upper()
+            ips = []
+            try:
+                doh_url = f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(host)}&type={urllib.parse.quote(rtype_str)}"
+                resp = _http_request("GET", doh_url, headers={"Accept": "application/dns-json"}, timeout=min(5.0, float(self.timeout or 4.0)))
+                if resp.ok:
+                    payload = resp.json()
+                    for ans in payload.get("Answer", []) or []:
+                        data = str(ans.get("data", "")).strip()
+                        if data:
+                            try:
+                                ip_obj = ipaddress.ip_address(data)
+                                if _is_blocked_ip(ip_obj):
+                                    continue
+                            except ValueError:
+                                pass
+                            ips.append(_DnsAnswerItem(data))
+            except Exception:
+                pass
+            if not ips and rtype_str in ("A", "AAAA"):
+                try:
+                    family = _host_socket.AF_INET6 if rtype_str == "AAAA" else _host_socket.AF_INET
+                    infos = _host_socket.getaddrinfo(host, None, family=family, proto=_host_socket.IPPROTO_TCP)
+                    seen = set()
+                    for info in infos:
+                        addr = info[4][0].split("%")[0]
+                        if addr in seen:
+                            continue
+                        try:
+                            if _is_blocked_ip(ipaddress.ip_address(addr)):
+                                continue
+                        except ValueError:
+                            continue
+                        seen.add(addr)
+                        ips.append(_DnsAnswerItem(addr))
+                except Exception:
+                    pass
+            if not ips:
+                raise _NoAnswer(f"No public {rtype_str} records found for '{host}'")
+            return _DnsAnswer(ips, qname=host, rdtype=rtype_str)
+
+        def query(self, qname, rdtype="A", **kwargs):
+            return self.resolve(qname, rdtype=rdtype, **kwargs)
+
+    _dns_resolver_mod = _types.ModuleType("dns.resolver")
+    _dns_resolver_mod.Resolver = _DnsResolver
+    _dns_resolver_mod.NXDOMAIN = _NXDOMAIN
+    _dns_resolver_mod.NoAnswer = _NoAnswer
+    _dns_resolver_mod.NoNameservers = _NoNameservers
+    _dns_resolver_mod.Timeout = _Timeout
+    _dns_resolver_mod.resolve = lambda qname, rdtype="A", **kw: _DnsResolver().resolve(qname, rdtype=rdtype, **kw)
+    _dns_resolver_mod.query = _dns_resolver_mod.resolve
+
+    _dns_rdatatype_mod = _types.ModuleType("dns.rdatatype")
+    _dns_rdatatype_mod.A = "A"
+    _dns_rdatatype_mod.AAAA = "AAAA"
+    _dns_rdatatype_mod.CNAME = "CNAME"
+    _dns_rdatatype_mod.TXT = "TXT"
+
+    _dns_mod = _types.ModuleType("dns")
+    _dns_mod.resolver = _dns_resolver_mod
+    _dns_mod.exception = _dns_exception_mod
+    _dns_mod.rdatatype = _dns_rdatatype_mod
+
+    _OPTIONAL_LIBS["dns"] = _dns_mod
+    _OPTIONAL_LIBS["dns.resolver"] = _dns_resolver_mod
+    _OPTIONAL_LIBS["dns.exception"] = _dns_exception_mod
+    _OPTIONAL_LIBS["dns.rdatatype"] = _dns_rdatatype_mod
+
+# --- Plotly shim (when real plotly isn't installed) ---
+if "plotly" not in _OPTIONAL_LIBS:
+    class _PlotlyTrace(dict):
+        def __init__(self, trace_type, **kwargs):
+            super().__init__(type=trace_type, **{k: v for k, v in kwargs.items() if v is not None})
+
+    class _PlotlyFigure:
+        def __init__(self, data=None, layout=None, **kwargs):
+            if data is None:
+                self.data = []
+            elif isinstance(data, list):
+                self.data = list(data)
+            else:
+                self.data = [data]
+            self.layout = dict(layout) if isinstance(layout, dict) else {}
+            if kwargs:
+                self.layout.update(kwargs)
+
+        def add_trace(self, trace, row=None, col=None, secondary_y=None):
+            t = dict(trace) if isinstance(trace, dict) else {}
+            if row is not None and row > 1:
+                suffix = str(row)
+                t.setdefault("xaxis", f"x{suffix}")
+                t.setdefault("yaxis", f"y{suffix}")
+            self.data.append(t)
+            return self
+
+        def add_hline(self, y, line_dash=None, line_color=None, annotation_text=None, row=None, col=None, **kwargs):
+            shapes = self.layout.setdefault("shapes", [])
+            yref = f"y{row}" if (row and row > 1) else "y"
+            xref = f"x{row} domain" if (row and row > 1) else "paper"
+            shapes.append({
+                "type": "line", "xref": xref, "yref": yref,
+                "x0": 0, "x1": 1, "y0": y, "y1": y,
+                "line": {"color": line_color or "#888", "dash": line_dash or "dash", "width": kwargs.get("line_width", 1)},
+            })
+            if annotation_text:
+                self.add_annotation(x=1, y=y, xref=xref, yref=yref, text=str(annotation_text), showarrow=False)
+            return self
+
+        def add_vline(self, x, line_dash=None, line_color=None, annotation_text=None, row=None, col=None, **kwargs):
+            shapes = self.layout.setdefault("shapes", [])
+            xref = f"x{row}" if (row and row > 1) else "x"
+            yref = f"y{row} domain" if (row and row > 1) else "paper"
+            shapes.append({
+                "type": "line", "xref": xref, "yref": yref,
+                "x0": x, "x1": x, "y0": 0, "y1": 1,
+                "line": {"color": line_color or "#888", "dash": line_dash or "dash", "width": kwargs.get("line_width", 1)},
+            })
+            if annotation_text:
+                self.add_annotation(x=x, y=1, xref=xref, yref=yref, text=str(annotation_text), showarrow=False)
+            return self
+
+        def add_hrect(self, y0, y1, fillcolor=None, opacity=0.2, line_width=0, row=None, col=None, **kwargs):
+            shapes = self.layout.setdefault("shapes", [])
+            yref = f"y{row}" if (row and row > 1) else "y"
+            xref = f"x{row} domain" if (row and row > 1) else "paper"
+            shapes.append({
+                "type": "rect", "xref": xref, "yref": yref,
+                "x0": 0, "x1": 1, "y0": y0, "y1": y1,
+                "fillcolor": fillcolor or "rgba(100,149,237,0.2)", "opacity": opacity,
+                "line": {"width": line_width},
+            })
+            return self
+
+        def add_annotation(self, **kwargs):
+            self.layout.setdefault("annotations", []).append(kwargs)
+            return self
+
+        def update_layout(self, dict1=None, **kwargs):
+            if isinstance(dict1, dict):
+                self.layout.update(dict1)
+            self.layout.update(kwargs)
+            return self
+
+        def update_xaxes(self, row=None, col=None, **kwargs):
+            key = f"xaxis{row}" if (row and row > 1) else "xaxis"
+            self.layout.setdefault(key, {}).update(kwargs)
+            return self
+
+        def update_yaxes(self, row=None, col=None, **kwargs):
+            key = f"yaxis{row}" if (row and row > 1) else "yaxis"
+            self.layout.setdefault(key, {}).update(kwargs)
+            return self
+
+        def to_dict(self):
+            return {"data": self.data, "layout": self.layout}
+
+        def to_json(self, **kwargs):
+            return json.dumps(self.to_dict(), default=str)
+
+        def to_html(self, full_html=True, include_plotlyjs="cdn", div_id="plotly-chart", **kwargs):
+            spec_json = self.to_json()
+            div = f'<div id="{html.escape(str(div_id))}" style="width:100%;height:100%;"></div>'
+            script = f'<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script><script>Plotly.newPlot({json.dumps(str(div_id))}, ({spec_json}).data, ({spec_json}).layout, {{responsive:true}});</script>'
+            if full_html:
+                return f"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>{div}{script}</body></html>"
+            return f"{div}{script}"
+
+    _go_mod = _types.ModuleType("plotly.graph_objects")
+    _go_mod.Figure = _PlotlyFigure
+    _go_mod.Layout = lambda **kw: dict(kw)
+    _go_mod.Candlestick = lambda **kw: _PlotlyTrace("candlestick", **kw)
+    _go_mod.Ohlc = lambda **kw: _PlotlyTrace("ohlc", **kw)
+    _go_mod.Scatter = lambda **kw: _PlotlyTrace("scatter", **kw)
+    _go_mod.Bar = lambda **kw: _PlotlyTrace("bar", **kw)
+    _go_mod.Histogram = lambda **kw: _PlotlyTrace("histogram", **kw)
+    _go_mod.Heatmap = lambda **kw: _PlotlyTrace("heatmap", **kw)
+    _go_mod.Indicator = lambda **kw: _PlotlyTrace("indicator", **kw)
+    _go_mod.Pie = lambda **kw: _PlotlyTrace("pie", **kw)
+
+    _subplots_mod = _types.ModuleType("plotly.subplots")
+    def _make_subplots(rows=1, cols=1, shared_xaxes=False, row_heights=None, subplot_titles=None, **kwargs):
+        fig = _PlotlyFigure()
+        if rows > 1:
+            fig.layout["grid"] = {"rows": rows, "columns": cols, "pattern": "independent"}
+        return fig
+    _subplots_mod.make_subplots = _make_subplots
+
+    _pio_mod = _types.ModuleType("plotly.io")
+    _pio_mod.to_html = lambda fig, **kw: fig.to_html(**kw) if hasattr(fig, "to_html") else ""
+    _pio_mod.to_json = lambda fig, **kw: fig.to_json(**kw) if hasattr(fig, "to_json") else json.dumps(fig, default=str)
+
+    _px_mod = _types.ModuleType("plotly.express")
+    _px_mod.line = lambda data_frame=None, x=None, y=None, title=None, **kw: _PlotlyFigure(data=[_PlotlyTrace("scatter", mode="lines", x=x, y=y)], layout={"title": title} if title else {})
+    _px_mod.bar = lambda data_frame=None, x=None, y=None, title=None, **kw: _PlotlyFigure(data=[_PlotlyTrace("bar", x=x, y=y)], layout={"title": title} if title else {})
+    _px_mod.scatter = lambda data_frame=None, x=None, y=None, title=None, **kw: _PlotlyFigure(data=[_PlotlyTrace("scatter", mode="markers", x=x, y=y)], layout={"title": title} if title else {})
+
+    _plotly_mod = _types.ModuleType("plotly")
+    _plotly_mod.graph_objects = _go_mod
+    _plotly_mod.subplots = _subplots_mod
+    _plotly_mod.io = _pio_mod
+    _plotly_mod.express = _px_mod
+
+    _OPTIONAL_LIBS["plotly"] = _plotly_mod
+    _OPTIONAL_LIBS["plotly.graph_objects"] = _go_mod
+    _OPTIONAL_LIBS["plotly.subplots"] = _subplots_mod
+    _OPTIONAL_LIBS["plotly.io"] = _pio_mod
+    _OPTIONAL_LIBS["plotly.express"] = _px_mod
+
+# --- Lightweight yfinance shim (when real yfinance isn't installed) ---
+if "yfinance" not in _OPTIONAL_LIBS:
+    class _YfTicker:
+        def __init__(self, ticker):
+            self.ticker = str(ticker).strip()
+        def history(self, period="1mo", interval="1d", **kwargs):
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(self.ticker)}"
+            resp = _http_request("GET", url, params={"range": period, "interval": interval}, timeout=8.0)
+            resp.raise_for_status()
+            payload = resp.json()
+            res = (payload.get("chart", {}).get("result") or [None])[0]
+            if not res:
+                return [] if "pandas" not in _OPTIONAL_LIBS else _OPTIONAL_LIBS["pandas"].DataFrame()
+            ts = res.get("timestamp") or []
+            q = (res.get("indicators", {}).get("quote") or [{}])[0]
+            rows = []
+            for idx, t in enumerate(ts):
+                rows.append({
+                    "Date": datetime.datetime.fromtimestamp(t, tz=datetime.timezone.utc),
+                    "Open": (q.get("open") or [None])[idx] if idx < len(q.get("open") or []) else None,
+                    "High": (q.get("high") or [None])[idx] if idx < len(q.get("high") or []) else None,
+                    "Low": (q.get("low") or [None])[idx] if idx < len(q.get("low") or []) else None,
+                    "Close": (q.get("close") or [None])[idx] if idx < len(q.get("close") or []) else None,
+                    "Volume": (q.get("volume") or [None])[idx] if idx < len(q.get("volume") or []) else None,
+                })
+            if "pandas" in _OPTIONAL_LIBS:
+                df = _OPTIONAL_LIBS["pandas"].DataFrame(rows)
+                if not df.empty:
+                    df = df.set_index("Date")
+                return df
+            return rows
+        @property
+        def fast_info(self):
+            return {"symbol": self.ticker}
+        @property
+        def info(self):
+            return {"symbol": self.ticker}
+
+    _yf_mod = _types.ModuleType("yfinance")
+    _yf_mod.Ticker = _YfTicker
+    _yf_mod.download = lambda tickers, period="1mo", interval="1d", **kw: _YfTicker(tickers.split()[0] if isinstance(tickers, str) else tickers[0]).history(period=period, interval=interval, **kw)
+    _OPTIONAL_LIBS["yfinance"] = _yf_mod
+
+# --- Lightweight shims for typing_extensions, tenacity, cachetools, tabulate, orjson, ujson, certifi, dotenv ---
+if "typing_extensions" not in _OPTIONAL_LIBS:
+    _te_mod = _types.ModuleType("typing_extensions")
+    for _attr in ("TypedDict", "Literal", "Annotated", "Protocol", "runtime_checkable", "Final", "ClassVar", "ParamSpec", "TypeVar", "Concatenate", "Self", "NotRequired", "Required", "Unpack", "TypeAlias", "override"):
+        if hasattr(typing, _attr):
+            setattr(_te_mod, _attr, getattr(typing, _attr))
+        else:
+            setattr(_te_mod, _attr, typing.Any)
+    _OPTIONAL_LIBS["typing_extensions"] = _te_mod
+
+if "tenacity" not in _OPTIONAL_LIBS:
+    _tenacity_mod = _types.ModuleType("tenacity")
+    def _retry(stop=None, wait=None, retry=None, reraise=True, **kwargs):
+        max_attempts = getattr(stop, "max_attempt_number", 3) if stop is not None else 3
+        def deco(fn):
+            if inspect.iscoroutinefunction(fn):
+                @functools.wraps(fn)
+                async def async_wrap(*a, **kw):
+                    last_exc = None
+                    for i in range(max_attempts):
+                        try:
+                            return await fn(*a, **kw)
+                        except Exception as e:
+                            last_exc = e
+                            if i + 1 < max_attempts:
+                                await asyncio.sleep(0.15)
+                    raise last_exc
+                return async_wrap
+            @functools.wraps(fn)
+            def sync_wrap(*a, **kw):
+                last_exc = None
+                for i in range(max_attempts):
+                    try:
+                        return fn(*a, **kw)
+                    except Exception as e:
+                        last_exc = e
+                        if i + 1 < max_attempts:
+                            time.sleep(0.15)
+                raise last_exc
+            return sync_wrap
+        return deco
+    class _StopAfterAttempt:
+        def __init__(self, n): self.max_attempt_number = int(n)
+    _tenacity_mod.retry = _retry
+    _tenacity_mod.stop_after_attempt = _StopAfterAttempt
+    _tenacity_mod.wait_exponential = lambda *a, **kw: None
+    _tenacity_mod.wait_fixed = lambda *a, **kw: None
+    _tenacity_mod.retry_if_exception_type = lambda *a, **kw: None
+    _OPTIONAL_LIBS["tenacity"] = _tenacity_mod
+
+if "cachetools" not in _OPTIONAL_LIBS:
+    _cachetools_mod = _types.ModuleType("cachetools")
+    class _TTLCache(dict):
+        def __init__(self, maxsize=128, ttl=60, **kw):
+            super().__init__()
+            self.maxsize = maxsize
+            self.ttl = ttl
+    _cachetools_mod.TTLCache = _TTLCache
+    _cachetools_mod.LRUCache = _TTLCache
+    _cachetools_mod.cached = lambda cache, **kw: (lambda fn: fn)
+    _OPTIONAL_LIBS["cachetools"] = _cachetools_mod
+
+if "tabulate" not in _OPTIONAL_LIBS:
+    _tabulate_mod = _types.ModuleType("tabulate")
+    def _tabulate_fn(tabular_data, headers=(), tablefmt="pipe", **kwargs):
+        rows = list(tabular_data or [])
+        if not rows:
+            return ""
+        hdrs = list(headers) if headers else []
+        if not hdrs and isinstance(rows[0], dict):
+            hdrs = list(rows[0].keys())
+            rows = [[r.get(k, "") for k in hdrs] for r in rows]
+        lines = []
+        if hdrs:
+            lines.append("| " + " | ".join(str(h) for h in hdrs) + " |")
+            lines.append("| " + " | ".join("---" for _ in hdrs) + " |")
+        for r in rows:
+            lines.append("| " + " | ".join(str(c) for c in r) + " |")
+        return "\\n".join(lines)
+    _tabulate_mod.tabulate = _tabulate_fn
+    _OPTIONAL_LIBS["tabulate"] = _tabulate_mod
+
+if "orjson" not in _OPTIONAL_LIBS:
+    _orjson_mod = _types.ModuleType("orjson")
+    _orjson_mod.loads = json.loads
+    _orjson_mod.dumps = lambda obj, default=str, option=0: json.dumps(obj, default=default).encode("utf-8")
+    _orjson_mod.OPT_INDENT_2 = 1
+    _OPTIONAL_LIBS["orjson"] = _orjson_mod
+
+if "ujson" not in _OPTIONAL_LIBS:
+    _ujson_mod = _types.ModuleType("ujson")
+    _ujson_mod.loads = json.loads
+    _ujson_mod.dumps = lambda obj, **kw: json.dumps(obj, default=str)
+    _OPTIONAL_LIBS["ujson"] = _ujson_mod
+
+_certifi_mod = _types.ModuleType("certifi")
+_certifi_mod.where = lambda: "/etc/ssl/certs/ca-certificates.crt"
+
+_dotenv_mod = _types.ModuleType("dotenv")
+_dotenv_mod.load_dotenv = lambda *a, **kw: False
+_dotenv_mod.dotenv_values = lambda *a, **kw: {}
+
+# --- Safe os / sys / pathlib / socket / platform shims ---
 class _SafeOsPath:
     sep = "/"
     def join(self, a, *p): return "/".join([str(a).rstrip("/"), *[str(x).strip("/") for x in p]])
     def basename(self, p): return str(p).rsplit("/", 1)[-1]
     def dirname(self, p): return str(p).rsplit("/", 1)[0] if "/" in str(p) else ""
+    def splitext(self, p):
+        s = str(p)
+        idx = s.rfind(".")
+        return (s[:idx], s[idx:]) if idx > s.rfind("/") else (s, "")
     def exists(self, _p): return False
     def isfile(self, _p): return False
     def isdir(self, _p): return False
@@ -417,8 +1079,79 @@ _safe_os_mod = _types.ModuleType("os")
 _safe_os_mod.environ = {}
 _safe_os_mod.getenv = lambda key, default=None: default
 _safe_os_mod.path = _SafeOsPath()
+_safe_os_mod.sep = "/"
 
-# Safe urllib.request shim bound through SSRF validator
+_safe_sys_mod = _types.ModuleType("sys")
+_safe_sys_mod.version = _host_sys.version
+_safe_sys_mod.version_info = _host_sys.version_info
+_safe_sys_mod.maxsize = _host_sys.maxsize
+_safe_sys_mod.float_info = _host_sys.float_info
+_safe_sys_mod.platform = "linux"
+_safe_sys_mod.byteorder = _host_sys.byteorder
+
+class _SafePath:
+    def __init__(self, *parts):
+        self._p = "/".join(str(x).rstrip("/") for x in parts if str(x)) or "."
+    def __truediv__(self, other): return _SafePath(self._p, str(other))
+    def __str__(self): return self._p
+    @property
+    def name(self): return self._p.rsplit("/", 1)[-1]
+    @property
+    def suffix(self):
+        n = self.name
+        i = n.rfind(".")
+        return n[i:] if i != -1 else ""
+    @property
+    def stem(self):
+        n = self.name
+        i = n.rfind(".")
+        return n[:i] if i != -1 else n
+    def exists(self): return False
+    def is_file(self): return False
+    def is_dir(self): return False
+
+_safe_pathlib_mod = _types.ModuleType("pathlib")
+_safe_pathlib_mod.Path = _SafePath
+_safe_pathlib_mod.PurePath = _SafePath
+_safe_pathlib_mod.PurePosixPath = _SafePath
+
+def _blocked_raw_socket(*args, **kwargs):
+    raise PermissionError("Direct low-level socket creation is blocked in the sandbox; use requests/httpx/aiohttp.")
+
+def _safe_getaddrinfo(host, port, *args, **kwargs):
+    _validate_safe_outbound_url(f"https://{host}")
+    return _host_socket.getaddrinfo(host, port, *args, **kwargs)
+
+_safe_socket_mod = _types.ModuleType("socket")
+_safe_socket_mod.gaierror = _host_socket.gaierror
+_safe_socket_mod.herror = _host_socket.herror
+_safe_socket_mod.timeout = _host_socket.timeout
+_safe_socket_mod.error = _host_socket.error
+_safe_socket_mod.AF_INET = _host_socket.AF_INET
+_safe_socket_mod.AF_INET6 = _host_socket.AF_INET6
+_safe_socket_mod.SOCK_STREAM = _host_socket.SOCK_STREAM
+_safe_socket_mod.IPPROTO_TCP = _host_socket.IPPROTO_TCP
+_safe_socket_mod.inet_aton = _host_socket.inet_aton
+_safe_socket_mod.inet_ntoa = _host_socket.inet_ntoa
+_safe_socket_mod.inet_pton = _host_socket.inet_pton
+_safe_socket_mod.inet_ntop = _host_socket.inet_ntop
+_safe_socket_mod.htons = _host_socket.htons
+_safe_socket_mod.ntohs = _host_socket.ntohs
+_safe_socket_mod.setdefaulttimeout = lambda *a, **kw: None
+_safe_socket_mod.getdefaulttimeout = lambda: 8.0
+_safe_socket_mod.getaddrinfo = _safe_getaddrinfo
+_safe_socket_mod.socket = _blocked_raw_socket
+_safe_socket_mod.create_connection = _blocked_raw_socket
+
+_safe_platform_mod = _types.ModuleType("platform")
+_safe_platform_mod.system = lambda: "Linux"
+_safe_platform_mod.python_version = lambda: "3.11"
+_safe_platform_mod.machine = lambda: "x86_64"
+
+_safe_getpass_mod = _types.ModuleType("getpass")
+_safe_getpass_mod.getuser = lambda: "sandbox"
+
+# --- Safe urllib.request shim bound through SSRF validator ---
 def _safe_urlopen(url_or_req, data=None, timeout=8):
     if isinstance(url_or_req, urllib.request.Request):
         _validate_safe_outbound_url(url_or_req.full_url)
@@ -433,11 +1166,15 @@ _safe_urllib_mod = _types.ModuleType("urllib")
 _safe_urllib_mod.parse = urllib.parse
 _safe_urllib_mod.error = urllib.error
 _safe_urllib_mod.request = _safe_urllib_req_mod
+_safe_urllib_mod.robotparser = urllib.robotparser
 
 _xml_etree_mod = _types.ModuleType("xml.etree")
 _xml_etree_mod.ElementTree = _et
+_xml_dom_pkg = _types.ModuleType("xml.dom")
+_xml_dom_pkg.minidom = _xml_dom_minidom
 _xml_mod = _types.ModuleType("xml")
 _xml_mod.etree = _xml_etree_mod
+_xml_mod.dom = _xml_dom_pkg
 
 _concurrent_mod = _types.ModuleType("concurrent")
 _concurrent_mod.futures = _concurrent_futures
@@ -455,6 +1192,7 @@ _SAFE_MODULES = {
     "decimal": decimal,
     "fractions": fractions,
     "collections": collections,
+    "collections.abc": collections.abc,
     "itertools": itertools,
     "functools": functools,
     "operator": operator,
@@ -467,6 +1205,7 @@ _SAFE_MODULES = {
     "hashlib": hashlib,
     "hmac": hmac,
     "base64": base64,
+    "binascii": binascii,
     "secrets": secrets,
     "time": time,
     "uuid": uuid,
@@ -474,9 +1213,13 @@ _SAFE_MODULES = {
     "csv": csv,
     "io": io,
     "html": html,
+    "html.entities": _html_entities,
     "html.parser": _html_parser,
     "email": _email,
     "email.utils": _email_utils,
+    "email.mime": _email_mime,
+    "email.mime.text": _email_mime_text,
+    "email.mime.multipart": _email_mime_multipart,
     "copy": copy,
     "traceback": traceback,
     "warnings": warnings,
@@ -485,6 +1228,7 @@ _SAFE_MODULES = {
     "enum": enum,
     "abc": abc,
     "contextlib": contextlib,
+    "contextvars": contextvars,
     "bisect": bisect,
     "heapq": heapq,
     "queue": queue,
@@ -500,10 +1244,19 @@ _SAFE_MODULES = {
     "graphlib": graphlib,
     "mimetypes": mimetypes,
     "ipaddress": ipaddress,
+    "ast": ast,
+    "configparser": configparser,
+    "fnmatch": fnmatch,
+    "shlex": shlex,
+    "colorsys": colorsys,
+    "errno": errno,
+    "stat": stat,
     "concurrent": _concurrent_mod,
     "concurrent.futures": _concurrent_futures,
     "http": http,
     "http.client": http.client,
+    "http.cookies": http.cookies,
+    "http.cookiejar": http.cookiejar,
     "asyncio": asyncio,
     "typing": typing,
     "types": _types,
@@ -512,19 +1265,75 @@ _SAFE_MODULES = {
     "urllib.parse": urllib.parse,
     "urllib.error": urllib.error,
     "urllib.request": _safe_urllib_req_mod,
+    "urllib.robotparser": urllib.robotparser,
     "xml": _xml_mod,
     "xml.etree": _xml_etree_mod,
     "xml.etree.ElementTree": _et,
+    "xml.dom": _xml_dom_pkg,
+    "xml.dom.minidom": _xml_dom_minidom,
     "pydantic": _pydantic_mod,
+    "pydantic.v1": _pydantic_v1_mod,
+    "pydantic_settings": _pydantic_settings_mod,
+    "fastapi": _fastapi_mod,
+    "fastapi.responses": _fastapi_responses_mod,
+    "fastapi.encoders": _fastapi_encoders_mod,
+    "starlette": _starlette_mod,
+    "starlette.responses": _starlette_responses_mod,
+    "starlette.status": _starlette_status_mod,
+    "open_webui": _owui_mod,
+    "open_webui.env": _owui_env_mod,
+    "open_webui.utils": _owui_utils_mod,
+    "open_webui.utils.misc": _owui_misc_mod,
     "requests": _requests_mod,
+    "requests.exceptions": _requests_exceptions_mod,
+    "requests.adapters": _requests_adapters_mod,
     "httpx": _httpx_mod,
     "aiohttp": _aiohttp_mod,
+    "curl_cffi": _curl_cffi_mod,
+    "curl_cffi.requests": _curl_cffi_req_mod,
+    "cloudscraper": _cloudscraper_mod,
+    "certifi": _certifi_mod,
+    "dotenv": _dotenv_mod,
     "os": _safe_os_mod,
+    "sys": _safe_sys_mod,
+    "pathlib": _safe_pathlib_mod,
+    "socket": _safe_socket_mod,
+    "platform": _safe_platform_mod,
+    "getpass": _safe_getpass_mod,
 }
 if _zoneinfo is not None:
     _SAFE_MODULES["zoneinfo"] = _zoneinfo
+if _tomllib is not None:
+    _SAFE_MODULES["tomllib"] = _tomllib
 for _opt_k, _opt_mod in _OPTIONAL_LIBS.items():
     _SAFE_MODULES[_opt_k] = _opt_mod
+
+# Ensure shimmed modules can also be found if internal helpers look at sys.modules
+for _shim_name, _shim_mod in _SAFE_MODULES.items():
+    if _shim_name not in ("os", "sys", "socket", "pathlib"):
+        _host_sys.modules.setdefault(_shim_name, _shim_mod)
+
+# Root packages whose real installed submodules may be imported dynamically
+_DYNAMIC_IMPORT_ROOTS = {
+    "collections", "email", "html", "http", "xml", "concurrent", "asyncio",
+    "encodings", "zoneinfo", "logging", "warnings", "dataclasses", "functools",
+    "itertools", "typing", "urllib3", "numpy", "pandas", "scipy", "bs4", "lxml",
+    "dateutil", "pytz", "yaml", "jinja2", "tabulate", "markdown", "cachetools",
+    "tenacity", "openpyxl", "regex", "cryptography", "jwt", "typing_extensions",
+    "dns", "plotly", "matplotlib", "yfinance", "orjson", "ujson",
+}
+
+def _is_module_available(mod_name):
+    if mod_name in _SAFE_MODULES:
+        return True
+    root = mod_name.split(".")[0]
+    if root in _SAFE_MODULES and root in _DYNAMIC_IMPORT_ROOTS:
+        try:
+            if importlib.util.find_spec(mod_name) is not None:
+                return True
+        except Exception:
+            pass
+    return False
 
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     if name in _SAFE_MODULES:
@@ -536,12 +1345,19 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
             return _SAFE_MODULES[root]
         return mod
     root = name.split(".")[0]
+    if root in _SAFE_MODULES and root in _DYNAMIC_IMPORT_ROOTS:
+        try:
+            loaded = _real_import(name, globals, locals, fromlist, level)
+            _SAFE_MODULES[name] = loaded
+            return loaded
+        except Exception:
+            pass
     if root in _SAFE_MODULES and not fromlist:
         return _SAFE_MODULES[root]
     raise ImportError(f"Module '{name}' is not available in the isolated Python sandbox.")
 
 def _safe_getattr(obj, name, *default):
-    if isinstance(name, str) and name.startswith("__") and name.endswith("__"):
+    if isinstance(name, str) and name in ("__subclasses__", "__builtins__", "__bases__", "__mro__", "__globals__", "__code__", "__closure__", "__getattribute__"):
         raise AttributeError(f"Access to dunder attribute '{name}' is blocked.")
     return getattr(obj, name, *default)
 
@@ -571,10 +1387,10 @@ _SAFE_BUILTINS = {
     "GeneratorExit": GeneratorExit, "ImportError": ImportError, "ModuleNotFoundError": ModuleNotFoundError,
     "IndexError": IndexError, "KeyError": KeyError, "LookupError": LookupError,
     "NameError": NameError, "NotImplementedError": NotImplementedError, "OSError": OSError,
-    "OverflowError": OverflowError, "RuntimeError": RuntimeError, "StopAsyncIteration": StopAsyncIteration,
-    "StopIteration": StopIteration, "SyntaxError": SyntaxError, "TimeoutError": TimeoutError,
-    "TypeError": TypeError, "UnboundLocalError": UnboundLocalError, "UnicodeError": UnicodeError,
-    "ValueError": ValueError, "ZeroDivisionError": ZeroDivisionError,
+    "OverflowError": OverflowError, "PermissionError": PermissionError, "RuntimeError": RuntimeError,
+    "StopAsyncIteration": StopAsyncIteration, "StopIteration": StopIteration, "SyntaxError": SyntaxError,
+    "TimeoutError": TimeoutError, "TypeError": TypeError, "UnboundLocalError": UnboundLocalError,
+    "UnicodeError": UnicodeError, "ValueError": ValueError, "ZeroDivisionError": ZeroDivisionError,
     "Warning": Warning, "UserWarning": UserWarning, "DeprecationWarning": DeprecationWarning,
     "FutureWarning": FutureWarning, "RuntimeWarning": RuntimeWarning,
     "__build_class__": __build_class__,
@@ -584,7 +1400,7 @@ _SAFE_BUILTINS = {
 def _prepare_sandbox_namespace(module_name):
     mod = _types.ModuleType(module_name)
     mod.__dict__["__builtins__"] = _SAFE_BUILTINS
-    sys.modules[module_name] = mod
+    _host_sys.modules[module_name] = mod
     return mod.__dict__
 
 async def _noop_event_emitter(event=None):
@@ -615,5 +1431,21 @@ def _invoke_callable_openwebui(fn, kwargs_dict, extra_context=None):
     res = fn(**call_kwargs)
     if inspect.isawaitable(res):
         return asyncio.run(res)
+    return res
+
+def _serialize_tool_result(res):
+    if isinstance(res, _FastapiResponse):
+        text_body = res.content if isinstance(res.content, str) else res.body.decode("utf-8", errors="replace")
+        # Strip massive multi-megabyte inline plotly.js bundles if generated by real plotly
+        if len(text_body) > 250000 and "plotly" in text_body.lower():
+            text_body = re.sub(r"<script[^>]*>[\s\S]{100000,}?</script>", '<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>', text_body, count=1)
+        return {
+            "_type": "html_response" if "html" in str(res.media_type) else "http_response",
+            "status_code": res.status_code,
+            "media_type": res.media_type,
+            "headers": res.headers,
+            "html": text_body[:120000],
+            "truncated": len(text_body) > 120000,
+        }
     return res
 `;
