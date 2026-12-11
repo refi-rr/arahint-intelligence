@@ -268,12 +268,16 @@ class _HttpResponse:
     def __exit__(self, *args):
         return False
 
-def _http_request(method, url, params=None, headers=None, json_body=None, data=None, timeout=8, **kwargs):
+def _http_request(method, url, params=None, headers=None, json_body=None, data=None, timeout=8, verify=True, cookies=None, **kwargs):
     safe_url = _validate_safe_outbound_url(url)
     if params:
         parsed = urllib.parse.urlparse(safe_url)
         existing_qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-        for k, v in dict(params).items():
+        if isinstance(params, dict):
+            param_items = params.items()
+        else:
+            param_items = list(params)
+        for k, v in param_items:
             if v is not None:
                 if isinstance(v, bool):
                     existing_qs[str(k)] = ["true" if v else "false"]
@@ -284,8 +288,12 @@ def _http_request(method, url, params=None, headers=None, json_body=None, data=N
     req_headers = {"User-Agent": "Mozilla/5.0 (compatible; Arahint-OpenWebUI-Sandbox/1.0)"}
     if headers:
         req_headers.update({str(k): str(v) for k, v in dict(headers).items()})
+    if cookies and isinstance(cookies, dict) and "Cookie" not in req_headers and "cookie" not in req_headers:
+        req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
     if "json" in kwargs and json_body is None:
         json_body = kwargs.get("json")
+    if "content" in kwargs and data is None and json_body is None:
+        data = kwargs.get("content")
     body_bytes = None
     if json_body is not None:
         body_bytes = json.dumps(json_body).encode("utf-8")
@@ -300,8 +308,11 @@ def _http_request(method, url, params=None, headers=None, json_body=None, data=N
             body_bytes = str(data).encode("utf-8")
     req = urllib.request.Request(safe_url, data=body_bytes, headers=req_headers, method=str(method).upper())
     effective_timeout = _normalize_timeout(timeout, 8.0)
+    ssl_ctx = None
+    if verify is False or kwargs.get("ssl") is False:
+        ssl_ctx = ssl._create_unverified_context()
     try:
-        with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+        with urllib.request.urlopen(req, timeout=effective_timeout, context=ssl_ctx) as resp:
             raw = resp.read(3 * 1024 * 1024)
             return _HttpResponse(resp.status, resp.headers, raw, safe_url)
     except urllib.error.HTTPError as he:
@@ -316,44 +327,154 @@ _requests_mod.put = lambda url, data=None, json=None, **kw: _http_request("PUT",
 _requests_mod.patch = lambda url, data=None, json=None, **kw: _http_request("PATCH", url, data=data, json_body=json, **kw)
 _requests_mod.delete = lambda url, **kw: _http_request("DELETE", url, **kw)
 _requests_mod.head = lambda url, **kw: _http_request("HEAD", url, **kw)
+_requests_mod.options = lambda url, **kw: _http_request("OPTIONS", url, **kw)
 _requests_mod.Response = _HttpResponse
 _requests_mod.RequestException = Exception
 _requests_mod.HTTPError = RuntimeError
 _requests_mod.Timeout = TimeoutError
 _requests_mod.ConnectionError = ConnectionError
 
+class _HttpxHeaders(dict):
+    def __init__(self, initial=None):
+        super().__init__()
+        if initial:
+            items = initial.items() if isinstance(initial, dict) else initial
+            for k, v in items:
+                self[str(k)] = str(v)
+    def get(self, key, default=None):
+        kl = str(key).lower()
+        for k, v in self.items():
+            if k.lower() == kl:
+                return v
+        return default
+    def __contains__(self, key):
+        kl = str(key).lower()
+        return any(k.lower() == kl for k in self.keys())
+
+class _HttpxURL:
+    def __init__(self, url=""):
+        self._raw = str(url)
+        self._parsed = urllib.parse.urlparse(self._raw)
+        self.scheme = self._parsed.scheme
+        self.host = self._parsed.hostname or ""
+        self.port = self._parsed.port
+        self.path = self._parsed.path or "/"
+        self.query = self._parsed.query.encode("utf-8")
+        self.raw_path = (self.path + (("?" + self._parsed.query) if self._parsed.query else "")).encode("utf-8")
+        self.netloc = self._parsed.netloc.encode("utf-8")
+    def copy_with(self, **kwargs):
+        p = self._parsed
+        scheme = kwargs.get("scheme", p.scheme)
+        netloc = kwargs.get("netloc", p.netloc)
+        if "host" in kwargs:
+            port = kwargs.get("port", p.port)
+            netloc = f"{kwargs['host']}:{port}" if port else str(kwargs["host"])
+        path = kwargs.get("path", p.path)
+        query = kwargs.get("query", p.query)
+        if isinstance(query, bytes):
+            query = query.decode("utf-8")
+        return _HttpxURL(urllib.parse.urlunparse((scheme, netloc, path, p.params, query, p.fragment)))
+    def __str__(self):
+        return self._raw
+    def __repr__(self):
+        return f"URL({self._raw!r})"
+
+class _HttpxRequest:
+    def __init__(self, method, url, headers=None, content=None, extensions=None):
+        self.method = str(method).upper()
+        self.url = url if isinstance(url, _HttpxURL) else _HttpxURL(url)
+        self.headers = _HttpxHeaders(headers)
+        self.content = content if isinstance(content, bytes) else (str(content).encode("utf-8") if content is not None else b"")
+        self.extensions = dict(extensions or {})
+    def read(self):
+        return self.content
+
 class _Session:
-    def __init__(self, headers=None, timeout=8, **kwargs):
+    def __init__(self, headers=None, timeout=8, base_url="", params=None, cookies=None, verify=True, transport=None, mounts=None, **kwargs):
         self.headers = dict(headers) if headers else {}
         self.timeout = timeout
-        self.verify = True
-        self.cookies = {}
-        self.proxies = {}
-    def request(self, method, url, **kw):
+        self.base_url = str(base_url or "").rstrip("/")
+        self.params = dict(params) if params else {}
+        self.verify = verify
+        self.cookies = dict(cookies) if isinstance(cookies, dict) else {}
+        self.proxies = dict(kwargs.get("proxies") or {})
+        self.transport = transport
+        self.mounts = dict(mounts) if mounts else {}
+        self.is_closed = False
+    def _full_url(self, url):
+        s = str(url)
+        if self.base_url and s.startswith("/"):
+            return f"{self.base_url}{s}"
+        return s
+    def _prepare_kw(self, kw):
         merged = dict(self.headers)
         if kw.get("headers"):
-            merged.update(kw["headers"])
+            merged.update(dict(kw["headers"]))
         kw["headers"] = merged
+        if self.params:
+            merged_params = dict(self.params)
+            if kw.get("params") and isinstance(kw["params"], dict):
+                merged_params.update(kw["params"])
+            kw["params"] = merged_params
         if "timeout" not in kw:
             kw["timeout"] = self.timeout
-        return _http_request(method, url, **kw)
+        if "verify" not in kw:
+            kw["verify"] = getattr(self.transport, "verify", self.verify)
+        if "cookies" not in kw and self.cookies:
+            kw["cookies"] = self.cookies
+        return kw
+    def build_request(self, method, url, **kw):
+        kw = self._prepare_kw(dict(kw))
+        full_url = self._full_url(url)
+        if kw.get("params"):
+            parsed = urllib.parse.urlparse(full_url)
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            for k, v in dict(kw["params"]).items():
+                if v is not None:
+                    qs[str(k)] = [str(v)]
+            full_url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(qs, doseq=True)))
+        content = kw.get("content") or kw.get("data")
+        if content is None and kw.get("json") is not None:
+            content = json.dumps(kw["json"]).encode("utf-8")
+            kw["headers"].setdefault("Content-Type", "application/json")
+        return _HttpxRequest(method, full_url, headers=kw.get("headers"), content=content)
+    def send(self, request, **kw):
+        if self.transport is not None and type(self.transport).handle_request is not _HttpxHTTPTransport.handle_request:
+            return self.transport.handle_request(request)
+        return _http_request(request.method, str(request.url), headers=dict(request.headers), data=request.content or None, timeout=kw.get("timeout", self.timeout), verify=kw.get("verify", self.verify))
+    def request(self, method, url, **kw):
+        kw = self._prepare_kw(dict(kw))
+        full_url = self._full_url(url)
+        if self.transport is not None and type(self.transport).handle_request is not _HttpxHTTPTransport.handle_request:
+            req = self.build_request(method, url, **kw)
+            return self.transport.handle_request(req)
+        return _http_request(method, full_url, **kw)
     def get(self, url, **kw): return self.request("GET", url, **kw)
     def post(self, url, **kw): return self.request("POST", url, **kw)
     def put(self, url, **kw): return self.request("PUT", url, **kw)
     def patch(self, url, **kw): return self.request("PATCH", url, **kw)
     def delete(self, url, **kw): return self.request("DELETE", url, **kw)
     def head(self, url, **kw): return self.request("HEAD", url, **kw)
+    def options(self, url, **kw): return self.request("OPTIONS", url, **kw)
     def mount(self, *args, **kw): return None
-    def close(self): return None
+    def close(self): self.is_closed = True
     def __enter__(self): return self
-    def __exit__(self, *args): return False
+    def __exit__(self, *args): self.close(); return False
 _requests_mod.Session = _Session
 
 _requests_exceptions_mod = _types.ModuleType("requests.exceptions")
 _requests_exceptions_mod.RequestException = Exception
 _requests_exceptions_mod.HTTPError = RuntimeError
 _requests_exceptions_mod.Timeout = TimeoutError
+_requests_exceptions_mod.ConnectTimeout = TimeoutError
+_requests_exceptions_mod.ReadTimeout = TimeoutError
 _requests_exceptions_mod.ConnectionError = ConnectionError
+_requests_exceptions_mod.TooManyRedirects = RuntimeError
+_requests_exceptions_mod.ChunkedEncodingError = RuntimeError
+_requests_exceptions_mod.InvalidURL = ValueError
+_requests_exceptions_mod.SSLError = RuntimeError
+_requests_exceptions_mod.ProxyError = ConnectionError
+_requests_exceptions_mod.JSONDecodeError = ValueError
 _requests_mod.exceptions = _requests_exceptions_mod
 
 class _HTTPAdapter:
@@ -363,42 +484,253 @@ _requests_adapters_mod = _types.ModuleType("requests.adapters")
 _requests_adapters_mod.HTTPAdapter = _HTTPAdapter
 _requests_mod.adapters = _requests_adapters_mod
 
-_httpx_mod = _types.ModuleType("httpx")
-_httpx_mod.get = _requests_mod.get
-_httpx_mod.post = _requests_mod.post
-_httpx_mod.put = _requests_mod.put
-_httpx_mod.patch = _requests_mod.patch
-_httpx_mod.delete = _requests_mod.delete
-_httpx_mod.head = _requests_mod.head
-_httpx_mod.request = _http_request
-_httpx_mod.Client = _Session
-_httpx_mod.Response = _HttpResponse
-_httpx_mod.HTTPError = Exception
-_httpx_mod.RequestError = Exception
-_httpx_mod.HTTPStatusError = RuntimeError
+class _HTTPBasicAuth:
+    def __init__(self, username, password):
+        self.username = username
+        self.password = password
+_requests_auth_mod = _types.ModuleType("requests.auth")
+_requests_auth_mod.HTTPBasicAuth = _HTTPBasicAuth
+_requests_auth_mod.AuthBase = object
+_requests_mod.auth = _requests_auth_mod
+
+_requests_structures_mod = _types.ModuleType("requests.structures")
+_requests_structures_mod.CaseInsensitiveDict = _HttpxHeaders
+_requests_mod.structures = _requests_structures_mod
+
+_requests_models_mod = _types.ModuleType("requests.models")
+_requests_models_mod.Response = _HttpResponse
+_requests_models_mod.Request = _HttpxRequest
+_requests_mod.models = _requests_models_mod
+
+_requests_utils_mod = _types.ModuleType("requests.utils")
+_requests_utils_mod.quote = urllib.parse.quote
+_requests_utils_mod.unquote = urllib.parse.unquote
+_requests_utils_mod.default_headers = lambda: {"User-Agent": "Arahint-OpenWebUI-Sandbox/1.0"}
+_requests_utils_mod.dict_from_cookiejar = lambda cj: dict(cj) if isinstance(cj, dict) else {}
+_requests_mod.utils = _requests_utils_mod
+
+# --- Full httpx shim (AsyncClient, Client, AsyncHTTPTransport, HTTPTransport, URL, Headers, exceptions) ---
+class _HttpxError(Exception): pass
+class _HttpxRequestError(_HttpxError):
+    def __init__(self, message="", *, request=None):
+        super().__init__(message)
+        self.request = request
+class _HttpxTransportError(_HttpxRequestError): pass
+class _HttpxTimeoutException(_HttpxTransportError): pass
+class _HttpxConnectTimeout(_HttpxTimeoutException): pass
+class _HttpxReadTimeout(_HttpxTimeoutException): pass
+class _HttpxWriteTimeout(_HttpxTimeoutException): pass
+class _HttpxPoolTimeout(_HttpxTimeoutException): pass
+class _HttpxNetworkError(_HttpxTransportError): pass
+class _HttpxConnectError(_HttpxNetworkError): pass
+class _HttpxReadError(_HttpxNetworkError): pass
+class _HttpxWriteError(_HttpxNetworkError): pass
+class _HttpxCloseError(_HttpxNetworkError): pass
+class _HttpxProxyError(_HttpxTransportError): pass
+class _HttpxUnsupportedProtocol(_HttpxTransportError): pass
+class _HttpxProtocolError(_HttpxTransportError): pass
+class _HttpxLocalProtocolError(_HttpxProtocolError): pass
+class _HttpxRemoteProtocolError(_HttpxProtocolError): pass
+class _HttpxDecodingError(_HttpxRequestError): pass
+class _HttpxTooManyRedirects(_HttpxRequestError): pass
+class _HttpxHTTPStatusError(_HttpxError):
+    def __init__(self, message="", *, request=None, response=None):
+        super().__init__(message)
+        self.request = request
+        self.response = response
+
 class _HttpxTimeout:
-    def __init__(self, timeout=8.0, **kwargs):
-        self.total = timeout
+    def __init__(self, timeout=8.0, *, connect=None, read=None, write=None, pool=None):
+        self.connect = connect if connect is not None else timeout
+        self.read = read if read is not None else timeout
+        self.write = write if write is not None else timeout
+        self.pool = pool if pool is not None else timeout
+        nums = [float(x) for x in (timeout, connect, read, write, pool) if isinstance(x, (int, float))]
+        self.total = max(nums) if nums else 8.0
+
 class _HttpxLimits:
-    def __init__(self, **kwargs):
-        pass
-_httpx_mod.Timeout = _HttpxTimeout
-_httpx_mod.Limits = _HttpxLimits
+    def __init__(self, max_connections=100, max_keepalive_connections=20, keepalive_expiry=5.0, **kwargs):
+        self.max_connections = max_connections
+        self.max_keepalive_connections = max_keepalive_connections
+        self.keepalive_expiry = keepalive_expiry
+
+class _HttpxBaseTransport:
+    def handle_request(self, request):
+        raise NotImplementedError
+    def close(self):
+        return None
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        self.close()
+        return False
+
+class _HttpxAsyncBaseTransport:
+    async def handle_async_request(self, request):
+        raise NotImplementedError
+    async def aclose(self):
+        return None
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *args):
+        await self.aclose()
+        return False
+
+class _HttpxHTTPTransport(_HttpxBaseTransport):
+    def __init__(self, verify=True, cert=None, http1=True, http2=False, limits=None, trust_env=True, proxy=None, uds=None, local_address=None, retries=0, **kwargs):
+        self.verify = verify
+        self.cert = cert
+        self.http1 = http1
+        self.http2 = http2
+        self.limits = limits
+        self.proxy = proxy
+        self.local_address = local_address
+        self.retries = int(retries or 0)
+    def handle_request(self, request):
+        return _http_request(
+            request.method,
+            str(request.url),
+            headers=dict(request.headers),
+            data=request.content or None,
+            timeout=request.extensions.get("timeout", 8.0),
+            verify=self.verify,
+        )
+
+class _HttpxAsyncHTTPTransport(_HttpxAsyncBaseTransport):
+    def __init__(self, verify=True, cert=None, http1=True, http2=False, limits=None, trust_env=True, proxy=None, uds=None, local_address=None, retries=0, **kwargs):
+        self.verify = verify
+        self.cert = cert
+        self.http1 = http1
+        self.http2 = http2
+        self.limits = limits
+        self.proxy = proxy
+        self.local_address = local_address
+        self.retries = int(retries or 0)
+    async def handle_async_request(self, request):
+        return await asyncio.to_thread(
+            _http_request,
+            request.method,
+            str(request.url),
+            headers=dict(request.headers),
+            data=request.content or None,
+            timeout=request.extensions.get("timeout", 8.0),
+            verify=self.verify,
+        )
+
+class _HttpxCodes:
+    OK = 200
+    CREATED = 201
+    ACCEPTED = 202
+    NO_CONTENT = 204
+    BAD_REQUEST = 400
+    UNAUTHORIZED = 401
+    FORBIDDEN = 403
+    NOT_FOUND = 404
+    TOO_MANY_REQUESTS = 429
+    INTERNAL_SERVER_ERROR = 500
+    BAD_GATEWAY = 502
+    SERVICE_UNAVAILABLE = 503
+    @staticmethod
+    def is_success(value): return 200 <= int(value) <= 299
+    @staticmethod
+    def is_redirect(value): return 300 <= int(value) <= 399
+    @staticmethod
+    def is_client_error(value): return 400 <= int(value) <= 499
+    @staticmethod
+    def is_server_error(value): return 500 <= int(value) <= 599
+    @staticmethod
+    def is_error(value): return 400 <= int(value) <= 599
+
 class _AsyncClient(_Session):
+    async def send(self, request, **kw):
+        if self.transport is not None and type(self.transport).handle_async_request is not _HttpxAsyncHTTPTransport.handle_async_request:
+            return await self.transport.handle_async_request(request)
+        return await asyncio.to_thread(
+            _http_request,
+            request.method,
+            str(request.url),
+            headers=dict(request.headers),
+            data=request.content or None,
+            timeout=kw.get("timeout", self.timeout),
+            verify=kw.get("verify", getattr(self.transport, "verify", self.verify)),
+        )
     async def request(self, method, url, **kw):
-        return await asyncio.to_thread(_Session.request, self, method, url, **kw)
+        kw = self._prepare_kw(dict(kw))
+        full_url = self._full_url(url)
+        if self.transport is not None and type(self.transport).handle_async_request is not _HttpxAsyncHTTPTransport.handle_async_request:
+            req = self.build_request(method, url, **kw)
+            return await self.transport.handle_async_request(req)
+        return await asyncio.to_thread(_http_request, method, full_url, **kw)
     async def get(self, url, **kw): return await self.request("GET", url, **kw)
     async def post(self, url, **kw): return await self.request("POST", url, **kw)
     async def put(self, url, **kw): return await self.request("PUT", url, **kw)
     async def patch(self, url, **kw): return await self.request("PATCH", url, **kw)
     async def delete(self, url, **kw): return await self.request("DELETE", url, **kw)
     async def head(self, url, **kw): return await self.request("HEAD", url, **kw)
-    async def aclose(self): return None
+    async def options(self, url, **kw): return await self.request("OPTIONS", url, **kw)
+    async def aclose(self): self.is_closed = True
     async def __aenter__(self): return self
-    async def __aexit__(self, *args): return False
+    async def __aexit__(self, *args): await self.aclose(); return False
+
+_httpx_mod = _types.ModuleType("httpx")
+_httpx_mod.__version__ = "0.27.2"
+_httpx_mod.get = _requests_mod.get
+_httpx_mod.post = _requests_mod.post
+_httpx_mod.put = _requests_mod.put
+_httpx_mod.patch = _requests_mod.patch
+_httpx_mod.delete = _requests_mod.delete
+_httpx_mod.head = _requests_mod.head
+_httpx_mod.options = _requests_mod.options
+_httpx_mod.request = _http_request
+_httpx_mod.Client = _Session
 _httpx_mod.AsyncClient = _AsyncClient
+_httpx_mod.Response = _HttpResponse
+_httpx_mod.Request = _HttpxRequest
+_httpx_mod.URL = _HttpxURL
+_httpx_mod.Headers = _HttpxHeaders
+_httpx_mod.Cookies = dict
+_httpx_mod.QueryParams = dict
+_httpx_mod.Timeout = _HttpxTimeout
+_httpx_mod.Limits = _HttpxLimits
+_httpx_mod.BaseTransport = _HttpxBaseTransport
+_httpx_mod.AsyncBaseTransport = _HttpxAsyncBaseTransport
+_httpx_mod.HTTPTransport = _HttpxHTTPTransport
+_httpx_mod.AsyncHTTPTransport = _HttpxAsyncHTTPTransport
+_httpx_mod.Proxy = lambda url, **kw: str(url)
+_httpx_mod.Auth = object
+_httpx_mod.BasicAuth = _HTTPBasicAuth
+_httpx_mod.codes = _HttpxCodes
+_httpx_mod.HTTPError = _HttpxError
+_httpx_mod.RequestError = _HttpxRequestError
+_httpx_mod.TransportError = _HttpxTransportError
+_httpx_mod.TimeoutException = _HttpxTimeoutException
+_httpx_mod.ConnectTimeout = _HttpxConnectTimeout
+_httpx_mod.ReadTimeout = _HttpxReadTimeout
+_httpx_mod.WriteTimeout = _HttpxWriteTimeout
+_httpx_mod.PoolTimeout = _HttpxPoolTimeout
+_httpx_mod.NetworkError = _HttpxNetworkError
+_httpx_mod.ConnectError = _HttpxConnectError
+_httpx_mod.ReadError = _HttpxReadError
+_httpx_mod.WriteError = _HttpxWriteError
+_httpx_mod.CloseError = _HttpxCloseError
+_httpx_mod.ProxyError = _HttpxProxyError
+_httpx_mod.UnsupportedProtocol = _HttpxUnsupportedProtocol
+_httpx_mod.ProtocolError = _HttpxProtocolError
+_httpx_mod.LocalProtocolError = _HttpxLocalProtocolError
+_httpx_mod.RemoteProtocolError = _HttpxRemoteProtocolError
+_httpx_mod.DecodingError = _HttpxDecodingError
+_httpx_mod.TooManyRedirects = _HttpxTooManyRedirects
+_httpx_mod.HTTPStatusError = _HttpxHTTPStatusError
+_httpx_mod.InvalidURL = ValueError
+_httpx_mod.CookieConflict = ValueError
+_httpx_mod.StreamError = RuntimeError
 
 # SSRF-safe curl_cffi & cloudscraper shims
+_curl_cffi_req_exc_mod = _types.ModuleType("curl_cffi.requests.exceptions")
+_curl_cffi_req_exc_mod.RequestsError = Exception
+_curl_cffi_req_exc_mod.HTTPError = RuntimeError
+_curl_cffi_req_exc_mod.Timeout = TimeoutError
+_curl_cffi_req_exc_mod.ConnectionError = ConnectionError
 _curl_cffi_req_mod = _types.ModuleType("curl_cffi.requests")
 _curl_cffi_req_mod.get = _requests_mod.get
 _curl_cffi_req_mod.post = _requests_mod.post
@@ -409,8 +741,10 @@ _curl_cffi_req_mod.request = _http_request
 _curl_cffi_req_mod.Session = _Session
 _curl_cffi_req_mod.AsyncSession = _AsyncClient
 _curl_cffi_req_mod.Response = _HttpResponse
+_curl_cffi_req_mod.exceptions = _curl_cffi_req_exc_mod
 _curl_cffi_mod = _types.ModuleType("curl_cffi")
 _curl_cffi_mod.requests = _curl_cffi_req_mod
+_curl_cffi_mod.CurlError = Exception
 
 _cloudscraper_mod = _types.ModuleType("cloudscraper")
 _cloudscraper_mod.create_scraper = lambda *args, **kwargs: _Session()
@@ -512,7 +846,15 @@ _aiohttp_mod.ClientResponse = _AiohttpResponse
 _aiohttp_mod.ClientError = Exception
 _aiohttp_mod.ClientResponseError = RuntimeError
 _aiohttp_mod.ClientConnectorError = ConnectionError
+_aiohttp_mod.ClientPayloadError = RuntimeError
+_aiohttp_mod.ContentTypeError = ValueError
+_aiohttp_mod.InvalidURL = ValueError
+_aiohttp_mod.ClientOSError = OSError
+_aiohttp_mod.ClientSSLError = RuntimeError
 _aiohttp_mod.ServerTimeoutError = TimeoutError
+_aiohttp_mod.CookieJar = dict
+_aiohttp_mod.DummyCookieJar = dict
+_aiohttp_mod.FormData = dict
 
 # --- urllib3 fallback shim (when real urllib3 isn't installed) ---
 if "urllib3" not in _OPTIONAL_LIBS:
@@ -1287,10 +1629,15 @@ _SAFE_MODULES = {
     "requests": _requests_mod,
     "requests.exceptions": _requests_exceptions_mod,
     "requests.adapters": _requests_adapters_mod,
+    "requests.auth": _requests_auth_mod,
+    "requests.structures": _requests_structures_mod,
+    "requests.models": _requests_models_mod,
+    "requests.utils": _requests_utils_mod,
     "httpx": _httpx_mod,
     "aiohttp": _aiohttp_mod,
     "curl_cffi": _curl_cffi_mod,
     "curl_cffi.requests": _curl_cffi_req_mod,
+    "curl_cffi.requests.exceptions": _curl_cffi_req_exc_mod,
     "cloudscraper": _cloudscraper_mod,
     "certifi": _certifi_mod,
     "dotenv": _dotenv_mod,
@@ -1313,26 +1660,48 @@ for _shim_name, _shim_mod in _SAFE_MODULES.items():
     if _shim_name not in ("os", "sys", "socket", "pathlib"):
         _host_sys.modules.setdefault(_shim_name, _shim_mod)
 
-# Root packages whose real installed submodules may be imported dynamically
-_DYNAMIC_IMPORT_ROOTS = {
-    "collections", "email", "html", "http", "xml", "concurrent", "asyncio",
-    "encodings", "zoneinfo", "logging", "warnings", "dataclasses", "functools",
-    "itertools", "typing", "urllib3", "numpy", "pandas", "scipy", "bs4", "lxml",
-    "dateutil", "pytz", "yaml", "jinja2", "tabulate", "markdown", "cachetools",
-    "tenacity", "openpyxl", "regex", "cryptography", "jwt", "typing_extensions",
-    "dns", "plotly", "matplotlib", "yfinance", "orjson", "ujson",
+# Low-level / FS / process / raw-socket modules strictly blocked in sandbox
+_SANDBOX_BLOCKED_MODS = {
+    "subprocess", "shutil", "ctypes", "_ctypes", "importlib", "pty", "tty", "termios",
+    "fcntl", "resource", "signal", "multiprocessing", "builtins", "gc",
+    "pickle", "_pickle", "marshal", "shelve", "dbm", "sqlite3", "posix", "nt",
+    "pwd", "grp", "spwd", "crypt", "syslog", "mmap", "msvcrt", "winreg", "_thread",
+    "socketserver", "http.server", "xmlrpc", "ftplib", "poplib", "imaplib", "smtplib",
+    "nntplib", "telnetlib", "glob", "tempfile", "fileinput", "linecache", "pdb", "bdb",
+    "trace", "faulthandler", "code", "codeop", "runpy", "pkgutil", "zipimport",
+    "modulefinder", "py_compile", "compileall", "venv", "ensurepip", "pip",
+    "sysconfig", "site", "distutils", "setuptools", "webbrowser", "tkinter", "turtle",
+    "curses", "readline", "rlcompleter", "_io", "_socket", "asyncio.subprocess",
+    "concurrent.futures.process",
 }
+
+def _is_blocked_module_name(mod_name):
+    if not mod_name:
+        return True
+    if mod_name in _SANDBOX_BLOCKED_MODS:
+        return True
+    parts = mod_name.split(".")
+    for i in range(1, len(parts) + 1):
+        prefix = ".".join(parts[:i])
+        if prefix in _SANDBOX_BLOCKED_MODS:
+            return True
+    if parts[0].startswith("_") and parts[0] != "__future__":
+        return True
+    return False
 
 def _is_module_available(mod_name):
     if mod_name in _SAFE_MODULES:
         return True
+    if _is_blocked_module_name(mod_name):
+        return False
     root = mod_name.split(".")[0]
-    if root in _SAFE_MODULES and root in _DYNAMIC_IMPORT_ROOTS:
-        try:
-            if importlib.util.find_spec(mod_name) is not None:
-                return True
-        except Exception:
-            pass
+    if root in _SAFE_MODULES:
+        return True
+    try:
+        if importlib.util.find_spec(mod_name) is not None:
+            return True
+    except Exception:
+        pass
     return False
 
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -1344,21 +1713,31 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
         if "." in name and root in _SAFE_MODULES:
             return _SAFE_MODULES[root]
         return mod
+    if _is_blocked_module_name(name):
+        raise ImportError(f"Module '{name}' is not permitted in the isolated Python sandbox.")
     root = name.split(".")[0]
-    if root in _SAFE_MODULES and root in _DYNAMIC_IMPORT_ROOTS:
-        try:
-            loaded = _real_import(name, globals, locals, fromlist, level)
-            _SAFE_MODULES[name] = loaded
-            return loaded
-        except Exception:
-            pass
+    try:
+        leaf_mod = importlib.import_module(name)
+        _SAFE_MODULES[name] = leaf_mod
+        if "." in name:
+            root_mod = _SAFE_MODULES.get(root) or importlib.import_module(root)
+            _SAFE_MODULES[root] = root_mod
+            return leaf_mod if fromlist else root_mod
+        return leaf_mod
+    except Exception:
+        pass
     if root in _SAFE_MODULES and not fromlist:
         return _SAFE_MODULES[root]
     raise ImportError(f"Module '{name}' is not available in the isolated Python sandbox.")
 
 def _safe_getattr(obj, name, *default):
-    if isinstance(name, str) and name in ("__subclasses__", "__builtins__", "__bases__", "__mro__", "__globals__", "__code__", "__closure__", "__getattribute__"):
-        raise AttributeError(f"Access to dunder attribute '{name}' is blocked.")
+    if isinstance(name, str) and name in (
+        "__subclasses__", "__builtins__", "__bases__", "__mro__", "__globals__",
+        "__code__", "__closure__", "__getattribute__",
+        "f_globals", "f_locals", "f_builtins", "f_back",
+        "gi_frame", "gi_code", "cr_frame", "cr_code", "ag_frame", "ag_code", "tb_frame",
+    ):
+        raise AttributeError(f"Access to restricted attribute '{name}' is blocked.")
     return getattr(obj, name, *default)
 
 def _safe_setattr(obj, name, value):

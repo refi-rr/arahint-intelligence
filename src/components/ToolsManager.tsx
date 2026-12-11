@@ -253,7 +253,7 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
           meta?: { description?: string };
         };
         nextCode = obj.content;
-        const candidateId = (obj.id || '').trim();
+        const candidateId = (obj.id || '').trim().replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
         if (/^[a-zA-Z][a-zA-Z0-9_]{1,48}$/.test(candidateId)) {
           setPyName(candidateId);
         }
@@ -486,9 +486,14 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
 
                 {selectedTool.kind === 'python' && selectedTool.pythonCode && (
                   <div>
-                    <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
-                      Python Source (OpenWebUI class Tools)
-                    </p>
+                    <div className="flex items-center justify-between mb-1">
+                      <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+                        Python Source (OpenWebUI class Tools)
+                      </p>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-zinc-500">
+                        {selectedTool.pythonCode.split('\n').length} lines · {selectedTool.pythonCode.length.toLocaleString()} chars
+                      </span>
+                    </div>
                     <pre className="p-3 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-950 text-slate-100 overflow-x-auto max-h-48 text-[11px] font-mono leading-relaxed">
                       {selectedTool.pythonCode}
                     </pre>
@@ -534,6 +539,21 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                     <pre className="p-3 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 overflow-x-auto text-xs font-mono text-slate-800 dark:text-zinc-200">
                       {JSON.stringify(lastTrace.result, null, 2)}
                     </pre>
+                    {lastTrace.status === 'error' && selectedTool.kind === 'python' && isAdmin && (
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                          Need to inspect syntax, entrypoint, or re-upload the full script?
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => openEditPython(selectedTool)}
+                          className="shrink-0 inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          <span>Edit &amp; Re-validate Script</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -657,7 +677,10 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                     htmlFor="py-tool-code"
                     className="block text-xs font-medium text-slate-700 dark:text-zinc-300"
                   >
-                    Python Source Code
+                    Python Source Code{' '}
+                    <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-400">
+                      ({pyCode.split('\n').length} lines · {pyCode.length.toLocaleString()} chars)
+                    </span>
                   </label>
                   <div className="flex items-center gap-3">
                     <input

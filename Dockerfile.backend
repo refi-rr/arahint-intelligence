@@ -8,7 +8,8 @@ RUN apt-get update \
     python3-dateutil python3-tz python3-dnspython python3-plotly python3-yaml \
     python3-jinja2 python3-tabulate python3-tenacity python3-cachetools \
     python3-markdown python3-typing-extensions python3-urllib3 python3-openpyxl \
-    python3-regex ca-certificates \
+    python3-regex python3-packaging python3-cryptography python3-jwt python3-jsonschema \
+    ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

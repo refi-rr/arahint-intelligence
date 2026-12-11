@@ -548,11 +548,6 @@ const PYTHON_PREFLIGHT_VALIDATOR = `
 ${PYTHON_OPENWEBUI_SHIM}
 import ast
 
-_HARD_BLOCKED_MODS = {
-    "subprocess", "shutil", "ctypes", "importlib", "pty", "multiprocessing",
-    "signal", "builtins", "resource", "fcntl", "termios", "pickle", "marshal", "sqlite3"
-}
-
 def _is_type_checking_guard(test_node):
     if isinstance(test_node, ast.Name) and test_node.id == "TYPE_CHECKING":
         return True
@@ -586,15 +581,13 @@ def _collect_required_imports(tree):
         if isinstance(node, ast.Import) and not in_try_import:
             for alias in node.names:
                 mod = alias.name
-                root = mod.split(".")[0]
-                if root in _HARD_BLOCKED_MODS:
+                if _is_blocked_module_name(mod):
                     blocked.append((mod, node.lineno))
                 elif not _is_module_available(mod):
                     missing.append((mod, node.lineno))
         elif isinstance(node, ast.ImportFrom) and not in_try_import and node.module:
             mod = node.module
-            root = mod.split(".")[0]
-            if root in _HARD_BLOCKED_MODS:
+            if _is_blocked_module_name(mod):
                 blocked.append((mod, node.lineno))
             elif not _is_module_available(mod):
                 missing.append((mod, node.lineno))
@@ -629,7 +622,11 @@ def _extract_tools_ast_meta(tree, preferred_entrypoint):
     for n in tree.body:
         if isinstance(n, ast.ClassDef) and n.name == "Tools":
             tools_node = n
-            break
+    if tools_node is None:
+        for n in ast.walk(tree):
+            if isinstance(n, ast.ClassDef) and n.name == "Tools":
+                tools_node = n
+                break
     if tools_node is None:
         return None
     methods = [
@@ -839,6 +836,35 @@ export async function inspectAndValidatePythonTool(
 const PYTHON_SANDBOX_RUNNER = `
 ${PYTHON_OPENWEBUI_SHIM}
 
+def _resolve_tool_callable(ToolsClass, instance, entrypoint):
+    fn = getattr(instance, entrypoint, None) if entrypoint else None
+    if callable(fn) and not isinstance(fn, type):
+        return fn
+    public_methods = []
+    for name in dir(instance):
+        if name.startswith("_"):
+            continue
+        cls_attr = getattr(ToolsClass, name, None)
+        if isinstance(cls_attr, type):
+            continue
+        val = getattr(instance, name, None)
+        if callable(val):
+            public_methods.append(name)
+    if entrypoint:
+        ep_low = entrypoint.lower()
+        for m in public_methods:
+            if m.lower() == ep_low:
+                return getattr(instance, m)
+    if len(public_methods) == 1:
+        return getattr(instance, public_methods[0])
+    if entrypoint:
+        ep_low = entrypoint.lower()
+        partial = [m for m in public_methods if ep_low in m.lower() or m.lower() in ep_low]
+        if len(partial) == 1:
+            return getattr(instance, partial[0])
+    avail = ", ".join(public_methods) if public_methods else "none"
+    raise ValueError(f"Method '{entrypoint}' not found on class Tools. Available methods: [{avail}]")
+
 def main():
     payload = json.loads(_host_sys.stdin.read() or "{}")
     source = payload["source"]
@@ -847,7 +873,17 @@ def main():
     valves_override = payload.get("valves") or {}
 
     env = _prepare_sandbox_namespace("__opendeck_tool__")
-    exec(compile(source, "<opendeck_python_tool>", "exec"), env, env)
+    try:
+        code_obj = compile(source, "<opendeck_python_tool>", "exec")
+    except SyntaxError as se:
+        hint = (se.text or "").strip()
+        msg = f"SyntaxError: {se.msg} (line {se.lineno})"
+        if hint:
+            msg += f" near '{hint[:80]}'"
+        if "expected 'except' or 'finally'" in str(se.msg):
+            msg += " — stored script appears truncated or has an unclosed try block; edit & re-upload the full .py/.json tool."
+        raise SyntaxError(msg)
+    exec(code_obj, env, env)
 
     ToolsClass = env.get("Tools")
     if ToolsClass is None:
@@ -866,10 +902,7 @@ def main():
             except Exception:
                 pass
 
-    fn = getattr(instance, entrypoint, None)
-    if not callable(fn):
-        raise ValueError(f"Method '{entrypoint}' not found on class Tools.")
-
+    fn = _resolve_tool_callable(ToolsClass, instance, entrypoint)
     result = _serialize_tool_result(_invoke_callable_openwebui(fn, args))
     _host_sys.stdout.write(json.dumps({"ok": True, "result": result, "logs": _TOOL_LOGS}, default=str))
 

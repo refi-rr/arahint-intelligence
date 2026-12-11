@@ -399,4 +399,76 @@ test('inspectAndValidatePythonTool and executePythonToolIsolated support FastAPI
   assert.match(String(chartRes.html), /BTCUSDT Chart/);
 });
 
+test('executePythonToolIsolated supports httpx.AsyncHTTPTransport, custom transport subclasses, dynamic safe modules, and smart method fallback', async () => {
+  const httpxAndDynamicScript = `
+import io
+import zipfile
+import locale
+import xml.etree.ElementTree
+from xml.etree.ElementTree import Element
+import httpx
 
+class CustomDnsTransport(httpx.AsyncHTTPTransport):
+    async def handle_async_request(self, request):
+        rewritten = request.url.copy_with(host="api.example.com")
+        return httpx.Response(200, {"X-Test": "ok"}, f"transport-ok:{rewritten}".encode("utf-8"), str(rewritten))
+
+class Tools:
+    async def scan_smc_levels(self, symbol: str = "BTCUSDT") -> dict:
+        """Scan market structure using httpx.AsyncHTTPTransport and safe stdlib modules."""
+        t1 = httpx.AsyncHTTPTransport(retries=2, verify=False, local_address="0.0.0.0")
+        t2 = httpx.HTTPTransport(retries=1)
+        async with httpx.AsyncClient(
+            base_url="https://example.org",
+            transport=CustomDnsTransport(),
+            timeout=httpx.Timeout(10.0, connect=4.0),
+            limits=httpx.Limits(max_connections=10),
+            verify=False,
+        ) as client:
+            resp = await client.get("/api/v3/klines")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("meta.txt", symbol)
+        el = Element("signal", attrib={"symbol": symbol})
+        return {
+            "transport_retries": t1.retries,
+            "sync_transport_retries": t2.retries,
+            "custom_transport_body": resp.text,
+            "zip_bytes": len(buf.getvalue()),
+            "xml_tag": el.tag,
+            "codes_ok": httpx.codes.OK,
+            "has_timeout_exc": issubclass(httpx.ConnectTimeout, httpx.TimeoutException),
+            "locale_type": type(locale.getlocale()).__name__,
+        }
+`;
+
+  const inspected = await inspectAndValidatePythonTool(httpxAndDynamicScript);
+  assert.deepEqual(inspected.availableEntrypoints, ['scan_smc_levels']);
+
+  // Simulate stale DB pythonEntrypoint='scan' while class Tools defines 'scan_smc_levels'
+  const res = (await executePythonToolIsolated({
+    source: httpxAndDynamicScript,
+    entrypoint: 'scan',
+    args: { symbol: 'BTCUSDT' },
+  })) as Record<string, unknown>;
+
+  assert.equal(res.transport_retries, 2);
+  assert.equal(res.sync_transport_retries, 1);
+  assert.match(String(res.custom_transport_body), /transport-ok:https:\/\/api\.example\.com\/api\/v3\/klines/);
+  assert.ok(Number(res.zip_bytes) > 0);
+  assert.equal(res.xml_tag, 'signal');
+  assert.equal(res.codes_ok, 200);
+  assert.equal(res.has_timeout_exc, true);
+  assert.equal(res.locale_type, 'tuple');
+
+  // Ensure dangerous submodules & frame inspection stay strictly blocked
+  await assert.rejects(
+    inspectAndValidatePythonTool(`
+import asyncio.subprocess
+class Tools:
+    def run(self):
+        return "no"
+`),
+    /Blocked import at line/i
+  );
+});
