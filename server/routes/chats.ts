@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import {
   appendChatMessage,
@@ -7,7 +8,7 @@ import {
   getChatById,
   getModelProfileById,
   getProviderByIdAny,
-  getSearchableChunks,
+  listActiveChatJobsByUser,
   listAllProviders,
   listAllTools,
   listChatsByUser,
@@ -15,6 +16,20 @@ import {
   listModelProfiles,
   updateChatRecord,
 } from '../db/database.ts';
+import {
+  collectAttachmentTextForGovernance,
+  MAX_CHAT_ATTACHMENT_BYTES,
+  MAX_CHAT_ATTACHMENTS,
+  MAX_EXTRACTED_TEXT_CHARS,
+  parseUploadedChatFile,
+} from '../lib/chatAttachments.ts';
+import {
+  attachChatJobStream,
+  getActiveChatJobSnapshot,
+  getLatestFailedChatJobSnapshot,
+  startBackgroundChatJob,
+  stopBackgroundChatJob,
+} from '../services/chatJobRunner.ts';
 import {
   getFunctionBySlug,
   getKillSwitchConfig,
@@ -54,6 +69,7 @@ import { generateGeminiEmbeddings } from '../services/gemini.ts';
 import { searchKnowledgeHybrid } from '../services/pgVectorStore.ts';
 import { runProviderCompletion } from '../services/providers.ts';
 import type {
+  ChatAttachment,
   MessageGovernanceMeta,
   ModelParameters,
   PublicUser,
@@ -64,6 +80,25 @@ import { modelParametersSchema } from './models.ts';
 
 export const chatsRouter = Router();
 export const openaiGatewayRouter = Router();
+
+const chatUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_CHAT_ATTACHMENT_BYTES,
+    files: MAX_CHAT_ATTACHMENTS,
+  },
+});
+
+const chatAttachmentSchema = z.object({
+  id: z.string().min(1).max(120),
+  name: z.string().min(1).max(200),
+  mimeType: z.string().min(1).max(160),
+  sizeBytes: z.number().int().min(0).max(MAX_CHAT_ATTACHMENT_BYTES),
+  kind: z.enum(['image', 'file']),
+  dataUrl: z.string().max(9_000_000).optional(),
+  extractedText: z.string().max(MAX_EXTRACTED_TEXT_CHARS + 500).optional(),
+  truncated: z.boolean().optional(),
+});
 
 const createChatSchema = z.object({
   title: z.string().trim().max(120).optional(),
@@ -89,7 +124,8 @@ const updateChatSchema = z.object({
 });
 
 const completionSchema = z.object({
-  message: z.string().trim().min(1, 'Message cannot be empty').max(32000),
+  message: z.string().trim().max(32000).optional().default(''),
+  attachments: z.array(chatAttachmentSchema).max(MAX_CHAT_ATTACHMENTS).optional().default([]),
   modelId: z.string().trim().min(1).optional(),
   providerId: z.string().trim().min(1).optional(),
   collectionIds: z.array(z.string()).optional(),
@@ -156,9 +192,48 @@ async function runGlobalFilterStage(params: {
   return { body: current, appliedFilters };
 }
 
+chatsRouter.post('/attachments/upload', requireAuth('chat:write'), (req, res) => {
+  chatUpload.array('files', MAX_CHAT_ATTACHMENTS)(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      res.status(400).json({
+        error:
+          uploadErr instanceof Error
+            ? uploadErr.message
+            : 'Unable to process uploaded attachments.',
+      });
+      return;
+    }
+
+    const files = Array.isArray(req.files) ? req.files : [];
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Please select at least one file or image.' });
+      return;
+    }
+
+    try {
+      const attachments: ChatAttachment[] = [];
+      for (const file of files) {
+        attachments.push(
+          await parseUploadedChatFile({
+            originalname: file.originalname,
+            mimetype: file.mimetype,
+            buffer: file.buffer,
+          })
+        );
+      }
+      res.json({ attachments });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to parse uploaded file.',
+      });
+    }
+  });
+});
+
 chatsRouter.get('/', requireAuth(), (req, res) => {
   const chats = listChatsByUser(req.auth!.user.id);
-  res.json({ chats });
+  const activeJobs = listActiveChatJobsByUser(req.auth!.user.id);
+  res.json({ chats, activeJobs });
 });
 
 chatsRouter.post('/', requireAuth('chat:write'), (req, res) => {
@@ -227,7 +302,49 @@ chatsRouter.get('/:id', requireAuth(), (req, res) => {
     return;
   }
   const messages = listMessagesByChat(chat.id, req.auth!.user.id);
-  res.json({ chat, messages });
+  const activeJob = getActiveChatJobSnapshot(chat.id, req.auth!.user.id);
+  const lastMsg = messages[messages.length - 1];
+  const failedJob =
+    !activeJob && lastMsg?.role === 'user'
+      ? getLatestFailedChatJobSnapshot(chat.id, req.auth!.user.id)
+      : null;
+  res.json({ chat, messages, activeJob, failedJob });
+});
+
+chatsRouter.get('/:id/jobs/:jobId/stream', requireAuth(), (req, res) => {
+  const chat = getChatById(String(req.params.id), req.auth!.user.id);
+  if (!chat) {
+    res.status(404).json({ error: 'Chat not found.' });
+    return;
+  }
+  const ok = attachChatJobStream({
+    jobId: String(req.params.jobId),
+    chatId: chat.id,
+    userId: req.auth!.user.id,
+    res,
+    reqOnClose: (cb) => req.on('close', cb),
+  });
+  if (!ok) {
+    res.status(404).json({ error: 'Background job not found.' });
+  }
+});
+
+chatsRouter.post('/:id/jobs/:jobId/stop', requireAuth('chat:write'), (req, res) => {
+  const chat = getChatById(String(req.params.id), req.auth!.user.id);
+  if (!chat) {
+    res.status(404).json({ error: 'Chat not found.' });
+    return;
+  }
+  const result = stopBackgroundChatJob({
+    jobId: String(req.params.jobId),
+    chatId: chat.id,
+    userId: req.auth!.user.id,
+  });
+  if (!result.ok) {
+    res.status(404).json({ error: 'Background job not found.' });
+    return;
+  }
+  res.json({ ok: true, job: result.job, savedMessage: result.savedMessage });
 });
 
 chatsRouter.patch('/:id', requireAuth('chat:write'), (req, res) => {
@@ -288,7 +405,7 @@ chatsRouter.delete('/:id', requireAuth('chat:write'), (req, res) => {
   res.json({ ok: true });
 });
 
-// Streaming SSE Chat Completion with Kill Switch + Token Limits + PII Masking + Guardrails + Skills + Custom Params + Python Filter/Pipe + RAG + Tools
+// Background-capable Streaming SSE Chat Completion with Attachments, Kill Switch, Token Limits, PII Masking, Guardrails, Skills, Custom Params, Python Filter/Pipe, RAG & Tools
 chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res) => {
   const startedAt = Date.now();
   const user = req.auth!.user;
@@ -298,11 +415,29 @@ chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res)
     return;
   }
 
+  const existingActiveJob = getActiveChatJobSnapshot(chat.id, user.id);
+  if (existingActiveJob && existingActiveJob.status === 'running') {
+    res.status(409).json({
+      error: 'An AI response is already running in the background for this chat.',
+      activeJobId: existingActiveJob.id,
+    });
+    return;
+  }
+
   const parsed = completionSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid prompt.' });
     return;
   }
+
+  const rawAttachments = parsed.data.attachments as ChatAttachment[];
+  const rawMessage = parsed.data.message.trim();
+  if (!rawMessage && rawAttachments.length === 0) {
+    res.status(400).json({ error: 'Please enter a message or attach a file/image.' });
+    return;
+  }
+  const effectiveRawMessage =
+    rawMessage || `Please analyze the attached file(s) or image(s): ${rawAttachments.map((a) => a.name).join(', ')}`;
 
   const requestedModelId = parsed.data.modelId || chat.modelId;
   if (!requestedModelId) {
@@ -377,7 +512,10 @@ chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res)
   }
 
   // --- Governance Step 2: Token Usage Quota ---
-  const estimatedPromptTokens = estimateTokenCount(parsed.data.message);
+  const attachmentTextForQuota = collectAttachmentTextForGovernance(rawAttachments);
+  const estimatedPromptTokens = estimateTokenCount(
+    attachmentTextForQuota ? `${effectiveRawMessage}\n${attachmentTextForQuota}` : effectiveRawMessage
+  );
   const quotaCheck = checkTokenQuota({
     limits: listTokenLimits(),
     usage: getQuotaUsageSnapshot(user.id, user.tenantId),
@@ -403,12 +541,12 @@ chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res)
     return;
   }
 
-  // --- Governance Step 3: Input PII Masking ---
+  // --- Governance Step 3 & 4: Input PII Masking & Input Guardrails (Prompt + Attached File Text) ---
   const piiRules = listPiiRules();
-  const inputPii = applyPiiMasking(parsed.data.message, piiRules, 'input');
-
-  // --- Governance Step 4: Input Guardrails ---
   const guardrailRules = listGuardrailRules();
+  const inputPii = applyPiiMasking(effectiveRawMessage, piiRules, 'input');
+  let totalInputPiiRedactions = inputPii.redactionCount;
+
   const inputGuard = evaluateGuardrails(inputPii.maskedText, guardrailRules, 'input');
   if (!inputGuard.allowed) {
     recordUsageLog({
@@ -423,10 +561,44 @@ chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res)
       latencyMs: Date.now() - startedAt,
       status: 'blocked_guardrail',
       guardrailAction: `block:${inputGuard.hits.map((h) => h.ruleName).join(',')}`,
-      piiMaskedCount: inputPii.redactionCount,
+      piiMaskedCount: totalInputPiiRedactions,
     });
     res.status(400).json({ error: inputGuard.blockMessage || 'Blocked by guardrail policy.' });
     return;
+  }
+
+  const allInputGuardHits = [...inputGuard.hits];
+  const sanitizedAttachments: ChatAttachment[] = [];
+  for (const att of rawAttachments) {
+    if (att.kind === 'file' && att.extractedText) {
+      const attPii = applyPiiMasking(att.extractedText, piiRules, 'input');
+      totalInputPiiRedactions += attPii.redactionCount;
+      const attGuard = evaluateGuardrails(attPii.maskedText, guardrailRules, 'input');
+      if (!attGuard.allowed) {
+        recordUsageLog({
+          userId: user.id,
+          tenantId: user.tenantId,
+          modelId: requestedModelId,
+          providerId: effectiveProviderId,
+          promptTokens: estimatedPromptTokens,
+          completionTokens: 0,
+          totalTokens: 0,
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startedAt,
+          status: 'blocked_guardrail',
+          guardrailAction: `block:${attGuard.hits.map((h) => h.ruleName).join(',')}`,
+          piiMaskedCount: totalInputPiiRedactions,
+        });
+        res.status(400).json({
+          error: attGuard.blockMessage || `Attachment "${att.name}" blocked by guardrail policy.`,
+        });
+        return;
+      }
+      allInputGuardHits.push(...attGuard.hits);
+      sanitizedAttachments.push({ ...att, extractedText: attGuard.sanitizedText });
+    } else {
+      sanitizedAttachments.push(att);
+    }
   }
 
   const sanitizedUserPrompt = inputGuard.sanitizedText;
@@ -439,14 +611,16 @@ chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res)
     chatModelParams,
   });
 
-  // Persist user message (store masked version when PII was stripped so raw secrets aren't leaked into future context) & update chat settings
+  // Persist user message (with masked text/attachments) & update chat title/settings
   const existingMessages = listMessagesByChat(chat.id, user.id);
+  const titleCandidate =
+    rawMessage || rawAttachments.map((a) => a.name).join(', ') || 'New Chat';
   const autoTitle =
     existingMessages.length === 0 &&
     (chat.title === 'New Chat' ||
       chat.title === 'Welcome to OpenDeck' ||
       chat.title === 'Welcome to Arahint Intelligence (AI)')
-      ? sanitizedUserPrompt.slice(0, 56).replace(/\s+/g, ' ').trim()
+      ? titleCandidate.slice(0, 56).replace(/\s+/g, ' ').trim()
       : chat.title;
 
   updateChatRecord(chat.id, user.id, {
@@ -464,244 +638,36 @@ chatsRouter.post('/:id/completions', requireAuth('chat:write'), async (req, res)
     chatId: chat.id,
     role: 'user',
     content: sanitizedUserPrompt,
+    attachments: sanitizedAttachments.length > 0 ? sanitizedAttachments : undefined,
   });
 
-  // Switch response to Server-Sent Events (SSE)
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
+  const historyMessages = [...existingMessages, userMsg].map((m) => ({
+    role: m.role,
+    content: m.content,
+    attachments: m.attachments,
+  }));
 
-  const sendEvent = (event: string, data: unknown) => {
-    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  };
-
-  sendEvent('user_message', { message: userMsg, title: autoTitle });
-
-  try {
-    // 1. Low-Latency Hybrid RAG Retrieval (PostgreSQL pgvector HNSW + GIN tsvector or Embedded Hybrid RRF)
-    let citations: RagCitation[] = [];
-    let ragPrompt = '';
-    if (merged.collectionIds.length > 0 && !shouldSkipRagForTrivialQuery(sanitizedUserPrompt)) {
-      const [queryEmb] = await generateGeminiEmbeddings([sanitizedUserPrompt]);
-      const hybrid = await searchKnowledgeHybrid({
-        query: sanitizedUserPrompt,
-        queryEmbedding: queryEmb,
-        collectionIds: merged.collectionIds,
-        topK: 4,
-        maxContextTokens: 1600,
-      });
-      if (hybrid.matches.length > 0) {
-        citations = hybrid.matches.map((m) => ({
-          chunkId: m.id,
-          documentId: m.documentId,
-          documentName: m.documentName,
-          collectionId: m.collectionId,
-          collectionName: m.collectionName,
-          chunkIndex: m.chunkIndex,
-          score: m.score,
-          excerpt: m.content.slice(0, 420),
-        }));
-        ragPrompt = buildRagPromptContext(hybrid.matches);
-        sendEvent('citations', { citations });
-      }
-    }
-
-    // 2. Inject active Skills & connected Read-Only Data Sources catalog into system prompt
-    const skillsBlock = buildSkillsPromptBlock(merged.skillIds);
-    const dataSourcesBlock = buildChatDataSourcesPromptBlock();
-    let effectiveSystemPrompt = [
-      merged.systemPrompt.trim(),
-      skillsBlock.prompt,
-      dataSourcesBlock,
-      ragPrompt,
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-
-    // 3. Build history window & run global Python Filter inlet()
-    let history = [...existingMessages, userMsg]
-      .slice(-20)
-      .map((m) => ({ role: m.role, content: m.content }));
-
-    const inletRes = await runGlobalFilterStage({
-      stage: 'inlet',
-      body: {
-        model: requestedModelId,
-        systemPrompt: effectiveSystemPrompt,
-        messages: history,
-        params: merged.modelParams,
-      },
-      user,
-    });
-    if (Array.isArray(inletRes.body.messages)) {
-      history = inletRes.body.messages as Array<{
-        role: 'user' | 'assistant' | 'system';
-        content: string;
-      }>;
-    }
-    if (typeof inletRes.body.systemPrompt === 'string') {
-      effectiveSystemPrompt = inletRes.body.systemPrompt;
-    }
-
-    // 4. Execute either Python Pipe Function OR AI Provider Completion
-    let rawContent = '';
-    let reasoning: string | undefined;
-    let toolCalls: ToolCallTrace[] = [];
-    let usage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined;
-
-    if (isPipe && pipeFn) {
-      const pipeRes = await executePythonFunctionIsolated({
-        source: pipeFn.pythonCode,
-        className: 'Pipe',
-        methodName: 'pipe',
-        body: {
-          model: requestedModelId,
-          systemPrompt: effectiveSystemPrompt,
-          messages: history,
-          params: merged.modelParams,
-        },
-        user: {
-          id: user.id,
-          name: user.name,
-          email: user.email,
-          role: user.role,
-        },
-        valves: pipeFn.valves,
-      });
-      if (!pipeRes.ok) {
-        throw new Error(pipeRes.error || 'Python Pipe execution failed.');
-      }
-      rawContent =
-        typeof pipeRes.result === 'string'
-          ? pipeRes.result
-          : JSON.stringify(pipeRes.result, null, 2);
-      sendEvent('delta', { delta: rawContent });
-    } else {
-      const allTools = listAllTools();
-      const nativeDataTools = getNativeDataConnectorTools();
-      const activeTools = [
-        ...allTools.filter((t) => t.enabled && merged.toolIds.includes(t.id)),
-        ...nativeDataTools,
-      ];
-
-      const result = await runProviderCompletion({
-        provider: provider!,
-        modelId: effectiveBaseModelId,
-        systemPrompt: effectiveSystemPrompt,
-        history,
-        tools: activeTools,
-        userId: user.id,
-        collectionIds: merged.collectionIds,
-        modelParams: merged.modelParams,
-        callbacks: {
-          onDelta: (delta) => sendEvent('delta', { delta }),
-          onToolCall: (trace) => sendEvent('tool_call', { trace }),
-          onReasoning: (r) => sendEvent('reasoning', { reasoning: r }),
-        },
-      });
-      rawContent = result.content || 'No text output was returned by the model.';
-      reasoning = result.reasoning;
-      toolCalls = result.toolCalls;
-      usage = result.usage;
-    }
-
-    // 5. Output Guardrails + Output PII Masking + Global Python Filter outlet()
-    const outputGuard = evaluateGuardrails(rawContent, guardrailRules, 'output');
-    let finalContent = !outputGuard.allowed
-      ? outputGuard.blockMessage || 'Response blocked by output guardrail policy.'
-      : outputGuard.sanitizedText;
-
-    const outputPii = applyPiiMasking(finalContent, piiRules, 'output');
-    finalContent = outputPii.maskedText;
-
-    const outletRes = await runGlobalFilterStage({
-      stage: 'outlet',
-      body: {
-        model: requestedModelId,
-        content: finalContent,
-        messages: [...history, { role: 'assistant', content: finalContent }],
-      },
-      user,
-    });
-    if (typeof outletRes.body.content === 'string') {
-      finalContent = outletRes.body.content;
-    }
-
-    // 6. Compute & persist token usage telemetry
-    const promptTokens =
-      usage?.promptTokens ||
-      estimateTokenCount(
-        [effectiveSystemPrompt, ...history.map((m) => m.content)].join('\n')
-      );
-    const completionTokens = usage?.completionTokens || estimateTokenCount(finalContent);
-    const totalTokens = usage?.totalTokens || promptTokens + completionTokens;
-    const estimatedCostUsd = estimateCostUsd(promptTokens, completionTokens);
-    const totalPiiRedactions = inputPii.redactionCount + outputPii.redactionCount;
-    const guardrailWarnings = [
-      ...inputGuard.hits.map((h) => `${h.ruleName} (${h.action})`),
-      ...outputGuard.hits.map((h) => `${h.ruleName} (${h.action})`),
-    ];
-
-    recordUsageLog({
-      userId: user.id,
-      tenantId: user.tenantId,
-      modelId: requestedModelId,
-      providerId: effectiveProviderId,
-      promptTokens,
-      completionTokens,
-      totalTokens,
-      estimatedCostUsd,
-      latencyMs: Date.now() - startedAt,
-      status: !outputGuard.allowed ? 'blocked_guardrail' : 'ok',
-      guardrailAction: guardrailWarnings.length > 0 ? guardrailWarnings.join('; ') : null,
-      piiMaskedCount: totalPiiRedactions,
-    });
-
-    const governanceMeta: MessageGovernanceMeta = {
-      promptTokens,
-      completionTokens,
-      totalTokens,
-      estimatedCostUsd,
-      piiMaskedCount: totalPiiRedactions,
-      guardrailWarnings: guardrailWarnings.length > 0 ? guardrailWarnings : undefined,
-      appliedSkills: skillsBlock.appliedNames.length > 0 ? skillsBlock.appliedNames : undefined,
-      appliedFilters:
-        [...inletRes.appliedFilters, ...outletRes.appliedFilters].length > 0
-          ? [...inletRes.appliedFilters, ...outletRes.appliedFilters]
-          : undefined,
-    };
-
-    const assistantMsg = appendChatMessage({
-      chatId: chat.id,
-      role: 'assistant',
-      content: finalContent,
-      modelId: requestedModelId,
-      reasoning,
-      citations: citations.length > 0 ? citations : undefined,
-      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-      governanceMeta,
-    });
-
-    sendEvent('done', { message: assistantMsg });
-    res.end();
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Model completion failed.';
-    recordUsageLog({
-      userId: user.id,
-      tenantId: user.tenantId,
-      modelId: requestedModelId,
-      providerId: effectiveProviderId,
-      promptTokens: estimatedPromptTokens,
-      completionTokens: 0,
-      totalTokens: 0,
-      estimatedCostUsd: 0,
-      latencyMs: Date.now() - startedAt,
-      status: 'error',
-    });
-    sendEvent('error', { error: message });
-    res.end();
-  }
+  startBackgroundChatJob({
+    chatId: chat.id,
+    user,
+    requestedModelId,
+    effectiveProviderId,
+    effectiveBaseModelId,
+    isPipe,
+    pipeFn: pipeFn ? { pythonCode: pipeFn.pythonCode, valves: pipeFn.valves } : null,
+    provider,
+    sanitizedUserPrompt,
+    historyMessages,
+    mergedConfig: merged,
+    inputPiiRedactionCount: totalInputPiiRedactions,
+    inputGuardHits: allInputGuardHits.map((h) => ({ ruleName: h.ruleName, action: h.action })),
+    estimatedPromptTokens,
+    startedAt,
+    res,
+    userMsg,
+    autoTitle,
+    reqOnClose: (cb) => req.on('close', cb),
+  });
 });
 
 // --- OpenWebUI & OpenAI-Compatible API Gateway (/api/v1/* and /api/chat/completions) ---

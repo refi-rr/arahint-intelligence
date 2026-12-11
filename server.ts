@@ -5,7 +5,7 @@ import path from 'node:path';
 import express from 'express';
 import { config } from './server/config.ts';
 import { ensureAuditSchema, recordAuditEvent } from './server/db/auditDb.ts';
-import { getDb } from './server/db/database.ts';
+import { getDb, markStaleRunningChatJobsFailed } from './server/db/database.ts';
 import { ensureDataSourcesSchema } from './server/db/dataSourcesDb.ts';
 import { ensureExtensionsSchema } from './server/db/extensionsDb.ts';
 import { ensureWorkflowsSchema } from './server/db/workflowsDb.ts';
@@ -39,6 +39,7 @@ import {
 async function startHostServer() {
   // Initialize database tables, governance extensions, audit trail, read-only data connectors, & workflow automation tables
   getDb();
+  markStaleRunningChatJobsFailed();
   ensureExtensionsSchema();
   ensureWorkflowsSchema();
   ensureAuditSchema();
@@ -92,7 +93,7 @@ async function startHostServer() {
     next();
   });
 
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '16mb' }));
   app.use(observabilityMiddleware);
 
   // Prometheus 0.0.4 Text Exposition Scrape Endpoint

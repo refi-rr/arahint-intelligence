@@ -6,6 +6,7 @@ import {
   Database,
   KeyRound,
   Layers,
+  Loader2,
   LogOut,
   MessageSquare,
   Pencil,
@@ -32,6 +33,7 @@ interface SidebarProps {
   onSelectSection: (section: WorkspaceSection) => void;
   chats: ChatConversation[];
   activeChatId: string | null;
+  runningChatIds?: string[];
   onSelectChat: (chatId: string) => void;
   onNewChat: () => void;
   onRenameChat: (chatId: string, title: string) => Promise<void>;
@@ -48,6 +50,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectSection,
   chats,
   activeChatId,
+  runningChatIds = [],
   onSelectChat,
   onNewChat,
   onRenameChat,
@@ -149,9 +152,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onSelectSection('chat');
                 onCloseMobile();
               }}
-              className="flex-1 min-w-0 text-left truncate py-0.5 cursor-pointer"
+              className="flex-1 min-w-0 flex items-center gap-1.5 text-left py-0.5 cursor-pointer"
             >
-              {chat.title}
+              {runningChatIds.includes(chat.id) && (
+                <Loader2
+                  className="w-3.5 h-3.5 shrink-0 animate-spin text-blue-600 dark:text-blue-400"
+                  aria-label="Generating response in background"
+                />
+              )}
+              <span className="truncate">{chat.title}</span>
             </button>
             <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
               <button

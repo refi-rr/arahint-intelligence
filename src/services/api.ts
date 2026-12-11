@@ -2,7 +2,9 @@ import type {
   AccessibleModelEntry,
   AuditLogRecord,
   AuditLogStats,
+  ChatAttachment,
   ChatConversation,
+  ChatJobSnapshot,
   ChatMessage,
   DataSourceEndpointDef,
   DataSourceKind,
@@ -108,6 +110,117 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   return data as T;
+}
+
+export interface ChatStreamHandlers {
+  onUserMessage?: (msg: ChatMessage, title: string) => void;
+  onJobStarted?: (info: { jobId: string; chatId: string; modelId: string }) => void;
+  onSnapshot?: (job: ChatJobSnapshot) => void;
+  onCitations?: (citations: RagCitation[]) => void;
+  onToolCall?: (trace: ToolCallTrace) => void;
+  onReasoning?: (reasoning: string) => void;
+  onDelta?: (delta: string) => void;
+  onDone?: (msg: ChatMessage) => void;
+  onStopped?: (payload: { jobId?: string; message?: ChatMessage | null }) => void;
+  onError?: (error: string) => void;
+  onStreamDisconnected?: () => void;
+}
+
+async function consumeChatSseResponse(
+  resp: Response,
+  handlers: ChatStreamHandlers,
+  signal?: AbortSignal
+): Promise<void> {
+  if (!resp.ok || !resp.body) {
+    const errText = await resp.text();
+    let msg = `Completion request failed (${resp.status})`;
+    try {
+      const parsed = JSON.parse(errText) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      // ignore
+    }
+    handlers.onError?.(msg);
+    return;
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let receivedTerminalEvent = false;
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let sepIndex = buffer.indexOf('\n\n');
+      while (sepIndex !== -1) {
+        const rawBlock = buffer.slice(0, sepIndex);
+        buffer = buffer.slice(sepIndex + 2);
+
+        let eventName = 'message';
+        let dataLine = '';
+        for (const line of rawBlock.split('\n')) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+        }
+
+        if (dataLine) {
+          try {
+            const parsed = JSON.parse(dataLine);
+            if (eventName === 'user_message') {
+              handlers.onUserMessage?.(parsed.message, parsed.title);
+            } else if (eventName === 'job_started') {
+              handlers.onJobStarted?.(parsed);
+            } else if (eventName === 'snapshot') {
+              handlers.onSnapshot?.(parsed.job);
+            } else if (eventName === 'citations') {
+              handlers.onCitations?.(parsed.citations || []);
+            } else if (eventName === 'tool_call') {
+              handlers.onToolCall?.(parsed.trace);
+            } else if (eventName === 'reasoning') {
+              handlers.onReasoning?.(parsed.reasoning || '');
+            } else if (eventName === 'delta') {
+              handlers.onDelta?.(parsed.delta || '');
+            } else if (eventName === 'done') {
+              receivedTerminalEvent = true;
+              handlers.onDone?.(parsed.message);
+            } else if (eventName === 'stopped') {
+              receivedTerminalEvent = true;
+              handlers.onStopped?.(parsed);
+            } else if (eventName === 'error') {
+              receivedTerminalEvent = true;
+              handlers.onError?.(parsed.error || 'Unknown streaming error');
+            }
+          } catch {
+            // ignore malformed chunk
+          }
+        }
+
+        sepIndex = buffer.indexOf('\n\n');
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return;
+    }
+    handlers.onStreamDisconnected?.();
+    return;
+  }
+
+  if (!receivedTerminalEvent && !signal?.aborted) {
+    handlers.onStreamDisconnected?.();
+  }
 }
 
 export const api = {
@@ -903,7 +1016,8 @@ export const api = {
     ),
 
   // Chats
-  listChats: () => request<{ chats: ChatConversation[] }>('/api/chats'),
+  listChats: () =>
+    request<{ chats: ChatConversation[]; activeJobs?: ChatJobSnapshot[] }>('/api/chats'),
 
   createChat: (payload?: {
     title?: string;
@@ -921,9 +1035,23 @@ export const api = {
     }),
 
   getChat: (id: string) =>
-    request<{ chat: ChatConversation; messages: ChatMessage[] }>(
-      `/api/chats/${encodeURIComponent(id)}`
-    ),
+    request<{
+      chat: ChatConversation;
+      messages: ChatMessage[];
+      activeJob?: ChatJobSnapshot | null;
+      failedJob?: ChatJobSnapshot | null;
+    }>(`/api/chats/${encodeURIComponent(id)}`),
+
+  uploadChatAttachments: (files: File[]) => {
+    const form = new FormData();
+    for (const f of files) {
+      form.append('files', f);
+    }
+    return request<{ attachments: ChatAttachment[] }>('/api/chats/attachments/upload', {
+      method: 'POST',
+      body: form,
+    });
+  },
 
   updateChat: (
     id: string,
@@ -949,10 +1077,37 @@ export const api = {
       method: 'DELETE',
     }),
 
+  stopChatJob: (chatId: string, jobId: string) =>
+    request<{ ok: boolean; job: ChatJobSnapshot | null; savedMessage: ChatMessage | null }>(
+      `/api/chats/${encodeURIComponent(chatId)}/jobs/${encodeURIComponent(jobId)}/stop`,
+      { method: 'POST' }
+    ),
+
+  attachChatJobStream: async (
+    chatId: string,
+    jobId: string,
+    handlers: ChatStreamHandlers,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const headers: Record<string, string> = {};
+    if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
+    const resp = await fetch(
+      resolveApiUrl(`/api/chats/${encodeURIComponent(chatId)}/jobs/${encodeURIComponent(jobId)}/stream`),
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers,
+        signal,
+      }
+    );
+    await consumeChatSseResponse(resp, handlers, signal);
+  },
+
   streamCompletion: async (
     chatId: string,
     payload: {
       message: string;
+      attachments?: ChatAttachment[];
       modelId?: string;
       providerId?: string;
       collectionIds?: string[];
@@ -961,15 +1116,8 @@ export const api = {
       modelParams?: ModelParameters;
       systemPrompt?: string;
     },
-    handlers: {
-      onUserMessage?: (msg: ChatMessage, title: string) => void;
-      onCitations?: (citations: RagCitation[]) => void;
-      onToolCall?: (trace: ToolCallTrace) => void;
-      onReasoning?: (reasoning: string) => void;
-      onDelta?: (delta: string) => void;
-      onDone?: (msg: ChatMessage) => void;
-      onError?: (error: string) => void;
-    }
+    handlers: ChatStreamHandlers,
+    signal?: AbortSignal
   ): Promise<void> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
@@ -978,71 +1126,13 @@ export const api = {
       resolveApiUrl(`/api/chats/${encodeURIComponent(chatId)}/completions`),
       {
         method: 'POST',
+        credentials: 'same-origin',
         headers,
         body: JSON.stringify(payload),
+        signal,
       }
     );
-
-    if (!resp.ok || !resp.body) {
-      const errText = await resp.text();
-      let msg = `Completion request failed (${resp.status})`;
-      try {
-        const parsed = JSON.parse(errText) as { error?: string };
-        if (parsed.error) msg = parsed.error;
-      } catch {
-        // ignore
-      }
-      handlers.onError?.(msg);
-      return;
-    }
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      let sepIndex = buffer.indexOf('\n\n');
-      while (sepIndex !== -1) {
-        const rawBlock = buffer.slice(0, sepIndex);
-        buffer = buffer.slice(sepIndex + 2);
-
-        let eventName = 'message';
-        let dataLine = '';
-        for (const line of rawBlock.split('\n')) {
-          if (line.startsWith('event:')) eventName = line.slice(6).trim();
-          else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
-        }
-
-        if (dataLine) {
-          try {
-            const parsed = JSON.parse(dataLine);
-            if (eventName === 'user_message') {
-              handlers.onUserMessage?.(parsed.message, parsed.title);
-            } else if (eventName === 'citations') {
-              handlers.onCitations?.(parsed.citations || []);
-            } else if (eventName === 'tool_call') {
-              handlers.onToolCall?.(parsed.trace);
-            } else if (eventName === 'reasoning') {
-              handlers.onReasoning?.(parsed.reasoning || '');
-            } else if (eventName === 'delta') {
-              handlers.onDelta?.(parsed.delta || '');
-            } else if (eventName === 'done') {
-              handlers.onDone?.(parsed.message);
-            } else if (eventName === 'error') {
-              handlers.onError?.(parsed.error || 'Unknown streaming error');
-            }
-          } catch {
-            // ignore malformed chunk
-          }
-        }
-
-        sepIndex = buffer.indexOf('\n\n');
-      }
-    }
+    await consumeChatSseResponse(resp, handlers, signal);
   },
 
   // Observability: Prometheus Metrics & Comprehensive Audit Trail (Admin)

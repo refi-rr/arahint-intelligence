@@ -1,10 +1,12 @@
 import { GoogleGenAI, type Content } from '@google/genai';
+import { extractBase64FromDataUrl, formatPromptWithAttachments } from '../lib/chatAttachments.ts';
 import {
   buildDiscoveryCandidateUrls,
   extractDiscoveredModelIds,
 } from '../lib/providerUtils.ts';
 import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
 import type {
+  ChatAttachment,
   ModelParameters,
   ProviderRecord,
   ToolCallTrace,
@@ -23,15 +25,22 @@ export interface CompletionCallbacks {
   onReasoning?: (reasoning: string) => void;
 }
 
+export interface CompletionHistoryItem {
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  attachments?: ChatAttachment[];
+}
+
 export interface RunCompletionParams {
   provider: ProviderRecord;
   modelId: string;
   systemPrompt: string;
-  history: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
+  history: CompletionHistoryItem[];
   tools: ToolDefinitionRecord[];
   userId: string;
   collectionIds: string[];
   modelParams?: ModelParameters;
+  signal?: AbortSignal;
   callbacks: CompletionCallbacks;
 }
 
@@ -198,7 +207,16 @@ function extractGeminiUsage(meta?: {
   return { promptTokens, completionTokens, totalTokens };
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const err = new Error('Completion stopped by user.');
+    err.name = 'AbortError';
+    throw err;
+  }
+}
+
 async function runGeminiCompletion(params: RunCompletionParams): Promise<RunCompletionResult> {
+  throwIfAborted(params.signal);
   const ai =
     params.provider.type === 'gemini' && params.provider.apiKey
       ? new GoogleGenAI({ apiKey: params.provider.apiKey })
@@ -210,17 +228,22 @@ async function runGeminiCompletion(params: RunCompletionParams): Promise<RunComp
   const toolTraces: ToolCallTrace[] = [];
 
   const config = buildGeminiConfig(params, declarations);
+  if (params.signal) {
+    config.abortSignal = params.signal;
+  }
   let lastUsage: CompletionUsage | undefined;
   let reasoningAccum = '';
 
   // Up to 4 agentic tool-calling hops before final streamed response
   for (let hop = 0; hop < 4; hop++) {
+    throwIfAborted(params.signal);
     if (declarations.length > 0) {
       const response = await ai.models.generateContent({
         model,
         contents,
         config,
       });
+      throwIfAborted(params.signal);
 
       lastUsage = extractGeminiUsage(response.usageMetadata) || lastUsage;
       const thought = extractGeminiThoughts(response as never);
@@ -292,6 +315,7 @@ async function runGeminiCompletion(params: RunCompletionParams): Promise<RunComp
     });
     let fullText = '';
     for await (const chunk of stream) {
+      throwIfAborted(params.signal);
       lastUsage = extractGeminiUsage(chunk.usageMetadata) || lastUsage;
       const thought = extractGeminiThoughts(chunk as never);
       if (thought) {
@@ -344,7 +368,24 @@ async function runOpenAICompatibleCompletion(
     messages.push({ role: 'system', content: params.systemPrompt.trim() });
   }
   for (const m of params.history) {
-    messages.push({ role: m.role, content: m.content });
+    const text = formatPromptWithAttachments(m.content, m.attachments);
+    const images = (m.attachments || []).filter(
+      (att) => att.kind === 'image' && extractBase64FromDataUrl(att.dataUrl)
+    );
+    if (images.length > 0) {
+      const contentParts: Array<Record<string, unknown>> = [];
+      if (text.trim()) {
+        contentParts.push({ type: 'text', text });
+      }
+      for (const img of images) {
+        if (img.dataUrl) {
+          contentParts.push({ type: 'image_url', image_url: { url: img.dataUrl } });
+        }
+      }
+      messages.push({ role: m.role, content: contentParts });
+    } else {
+      messages.push({ role: m.role, content: text });
+    }
   }
 
   const openAiTools = params.tools.map((t) => ({
@@ -388,9 +429,11 @@ async function runOpenAICompatibleCompletion(
   const toolTraces: ToolCallTrace[] = [];
 
   for (let hop = 0; hop < 4; hop++) {
+    throwIfAborted(params.signal);
     const resp = await fetch(endpoint, {
       method: 'POST',
       headers,
+      signal: params.signal,
       body: JSON.stringify({
         ...extraBody,
         model: params.modelId,
@@ -511,7 +554,16 @@ async function runOllamaCompletion(params: RunCompletionParams): Promise<RunComp
     messages.push({ role: 'system', content: params.systemPrompt.trim() });
   }
   for (const m of params.history) {
-    messages.push({ role: m.role, content: m.content });
+    const text = formatPromptWithAttachments(m.content, m.attachments);
+    const base64Images = (m.attachments || [])
+      .filter((att) => att.kind === 'image')
+      .map((att) => extractBase64FromDataUrl(att.dataUrl)?.data)
+      .filter((v): v is string => Boolean(v));
+    messages.push({
+      role: m.role,
+      content: text,
+      ...(base64Images.length > 0 ? { images: base64Images } : {}),
+    });
   }
 
   const ollamaTools = params.tools.map((t) => ({
@@ -550,9 +602,11 @@ async function runOllamaCompletion(params: RunCompletionParams): Promise<RunComp
     body.think = true;
   }
 
+  throwIfAborted(params.signal);
   const resp = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: params.signal,
     body: JSON.stringify(body),
   });
 
@@ -628,7 +682,29 @@ async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunC
     system: params.systemPrompt || undefined,
     messages: params.history
       .filter((m) => m.role === 'user' || m.role === 'assistant')
-      .map((m) => ({ role: m.role, content: m.content })),
+      .map((m) => {
+        const text = formatPromptWithAttachments(m.content, m.attachments);
+        const images = (m.attachments || [])
+          .filter((att) => att.kind === 'image')
+          .map((att) => extractBase64FromDataUrl(att.dataUrl))
+          .filter((v): v is { mimeType: string; data: string } => Boolean(v));
+        if (images.length > 0) {
+          const blocks: Array<Record<string, unknown>> = [];
+          if (text.trim()) blocks.push({ type: 'text', text });
+          for (const img of images) {
+            blocks.push({
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: img.mimeType,
+                data: img.data,
+              },
+            });
+          }
+          return { role: m.role, content: blocks };
+        }
+        return { role: m.role, content: text };
+      }),
   };
 
   if (mp) {
@@ -650,6 +726,7 @@ async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunC
     }
   }
 
+  throwIfAborted(params.signal);
   const resp = await fetch(endpoint, {
     method: 'POST',
     headers: {
@@ -657,6 +734,7 @@ async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunC
       'x-api-key': params.provider.apiKey,
       'anthropic-version': '2023-06-01',
     },
+    signal: params.signal,
     body: JSON.stringify(body),
   });
 

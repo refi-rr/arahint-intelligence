@@ -1,5 +1,13 @@
-import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from '@google/genai';
-import type { ToolDefinitionRecord, ToolParametersSchema } from '../types.ts';
+import {
+  GoogleGenAI,
+  Type,
+  type Content,
+  type FunctionDeclaration,
+  type Part,
+  type Schema,
+} from '@google/genai';
+import { extractBase64FromDataUrl, formatPromptWithAttachments } from '../lib/chatAttachments.ts';
+import type { ChatAttachment, ToolDefinitionRecord, ToolParametersSchema } from '../types.ts';
 
 let clientInstance: GoogleGenAI | null = null;
 
@@ -212,12 +220,27 @@ export function toGeminiFunctionDeclarations(
 ): FunctionDeclaration[] {
   return tools.map((tool) => {
     const schema: ToolParametersSchema = tool.parameters;
-    const properties: Record<string, { type: Type; description: string }> = {};
+    const properties: Record<string, Schema> = {};
     for (const [key, prop] of Object.entries(schema.properties || {})) {
-      properties[key] = {
-        type: mapParamTypeToGemini(prop.type),
+      const mappedType = mapParamTypeToGemini(prop.type);
+      const entry: Schema = {
+        type: mappedType,
         description: prop.description || key,
       };
+      if (mappedType === Type.ARRAY) {
+        const inferredItemType = prop.items?.type
+          ? mapParamTypeToGemini(prop.items.type)
+          : /(number|numeric|float|int|price|amount|score|vals|values)/i.test(
+                `${key} ${prop.description || ''}`
+              )
+            ? Type.NUMBER
+            : Type.STRING;
+        entry.items = { type: inferredItemType };
+      }
+      if (Array.isArray(prop.enum) && prop.enum.length > 0) {
+        entry.enum = prop.enum;
+      }
+      properties[key] = entry;
     }
 
     const hasProps = Object.keys(properties).length > 0;
@@ -237,12 +260,39 @@ export function toGeminiFunctionDeclarations(
 }
 
 export function toGeminiContents(
-  history: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>
+  history: Array<{
+    role: 'user' | 'assistant' | 'system';
+    content: string;
+    attachments?: ChatAttachment[];
+  }>
 ): Content[] {
   return history
     .filter((m) => m.role === 'user' || m.role === 'assistant')
-    .map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }],
-    }));
+    .map((m) => {
+      const formattedText = formatPromptWithAttachments(m.content, m.attachments);
+      const parts: Part[] = [];
+      if (formattedText.trim()) {
+        parts.push({ text: formattedText });
+      }
+      for (const att of m.attachments || []) {
+        if (att.kind === 'image') {
+          const parsed = extractBase64FromDataUrl(att.dataUrl);
+          if (parsed) {
+            parts.push({
+              inlineData: {
+                mimeType: parsed.mimeType,
+                data: parsed.data,
+              },
+            });
+          }
+        }
+      }
+      if (parts.length === 0) {
+        parts.push({ text: m.content || ' ' });
+      }
+      return {
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts,
+      };
+    });
 }

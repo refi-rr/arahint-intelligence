@@ -186,6 +186,9 @@ export interface ToolParameterProperty {
   type: 'string' | 'number' | 'boolean' | 'object' | 'array';
   description: string;
   enum?: string[];
+  items?: {
+    type: 'string' | 'number' | 'boolean' | 'object' | 'array';
+  };
 }
 
 export interface ToolParametersSchema {
@@ -248,11 +251,42 @@ export interface MessageGovernanceMeta {
   latencyMs?: number;
 }
 
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'file';
+  dataUrl?: string;
+  extractedText?: string;
+  truncated?: boolean;
+}
+
+export type ChatJobStatus = 'running' | 'completed' | 'failed' | 'stopped';
+
+export interface ChatJobSnapshot {
+  id: string;
+  chatId: string;
+  userId: string;
+  modelId: string;
+  status: ChatJobStatus;
+  partialContent: string;
+  reasoning: string;
+  citations: RagCitation[];
+  toolCalls: ToolCallTrace[];
+  assistantMessageId?: string;
+  errorMessage?: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   chatId: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  attachments?: ChatAttachment[];
   reasoning?: string;
   modelId?: string;
   citations?: RagCitation[];

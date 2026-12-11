@@ -9,17 +9,23 @@ import {
   ChevronRight,
   Copy,
   Download,
+  FileText,
+  Loader2,
   Lock,
+  Paperclip,
   Play,
   Send,
   SlidersHorizontal,
+  Square,
   Wrench,
   X,
 } from 'lucide-react';
-import { api } from '../services/api';
+import { api, type ChatStreamHandlers } from '../services/api';
 import type {
   AccessibleModelEntry,
+  ChatAttachment,
   ChatConversation,
+  ChatJobSnapshot,
   ChatMessage,
   FunctionRecord,
   ModelParameters,
@@ -31,11 +37,20 @@ import type {
 interface ChatWorkspaceProps {
   chat: ChatConversation | null;
   messages: ChatMessage[];
+  activeJob?: ChatJobSnapshot | null;
+  failedJob?: ChatJobSnapshot | null;
   accessibleModels: AccessibleModelEntry[];
   actionFunctions: FunctionRecord[];
   onChatUpdated: (chat: ChatConversation) => void;
   onMessagesChange: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
   onCreateChatFirst: () => Promise<ChatConversation>;
+  onRunningJobChange?: (chatId: string, running: boolean, job?: ChatJobSnapshot | null) => void;
+}
+
+function formatAttachmentBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 const STARTER_PROMPTS = [
@@ -59,14 +74,24 @@ const STARTER_PROMPTS = [
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   chat,
   messages,
+  activeJob = null,
+  failedJob = null,
   accessibleModels,
   actionFunctions,
   onChatUpdated,
   onMessagesChange,
   onCreateChatFirst,
+  onRunningJobChange,
 }) => {
   const [input, setInput] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [uploadingAttachments, setUploadingAttachments] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<{ name: string; src: string } | null>(null);
+
   const [streaming, setStreaming] = useState(false);
+  const [streamingJobId, setStreamingJobId] = useState<string | null>(null);
+  const [stoppingJob, setStoppingJob] = useState(false);
   const [streamingContent, setStreamingContent] = useState('');
   const [streamingReasoning, setStreamingReasoning] = useState('');
   const [streamingCitations, setStreamingCitations] = useState<RagCitation[]>([]);
@@ -103,6 +128,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   >({});
 
   const bottomRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const activeChatIdRef = useRef<string | null>(chat?.id || null);
+  const prevChatIdRef = useRef<string | null>(chat?.id || null);
+  const activeAttachedJobRef = useRef<string | null>(null);
+  const activeStreamingChatIdRef = useRef<string | null>(null);
 
   const profileModels = useMemo(
     () => accessibleModels.filter((m) => m.isProfile),
@@ -158,8 +189,26 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   }, [activeModelParams]);
 
   useEffect(() => {
+    const nextChatId = chat?.id || null;
+    if (prevChatIdRef.current !== nextChatId) {
+      prevChatIdRef.current = nextChatId;
+      setError(null);
+    }
+    activeChatIdRef.current = nextChatId;
+  }, [chat?.id]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, streamingContent, streamingTools.length]);
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxImage]);
 
   useEffect(() => {
     const mp = chat?.modelParams || {};
@@ -319,13 +368,303 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const createStreamHandlers = (
+    targetChatId: string,
+    initialState?: {
+      accumulated?: string;
+      citations?: RagCitation[];
+      tools?: ToolCallTrace[];
+    }
+  ): ChatStreamHandlers => {
+    let accumulated = initialState?.accumulated || '';
+    const liveCitations: RagCitation[] = [...(initialState?.citations || [])];
+    const liveTools: ToolCallTrace[] = [...(initialState?.tools || [])];
+
+    const recoverFromSnapshot = async () => {
+      if (activeChatIdRef.current !== targetChatId) return;
+      await new Promise((r) => setTimeout(r, 800));
+      if (activeChatIdRef.current !== targetChatId) return;
+      try {
+        const res = await api.getChat(targetChatId);
+        if (activeChatIdRef.current !== targetChatId) return;
+        onChatUpdated(res.chat);
+        onMessagesChange(res.messages);
+        if (res.activeJob && res.activeJob.status === 'running') {
+          setStreaming(true);
+          setStreamingJobId(res.activeJob.id);
+          setStreamingContent(res.activeJob.partialContent);
+          setStreamingReasoning(res.activeJob.reasoning);
+          setStreamingCitations(res.activeJob.citations);
+          setStreamingTools(res.activeJob.toolCalls);
+          activeStreamingChatIdRef.current = null;
+          activeAttachedJobRef.current = null;
+          onRunningJobChange?.(targetChatId, true, res.activeJob);
+        } else {
+          setStreaming(false);
+          setStreamingJobId(null);
+          setStreamingContent('');
+          setStreamingReasoning('');
+          setStreamingCitations([]);
+          setStreamingTools([]);
+          activeStreamingChatIdRef.current = null;
+          activeAttachedJobRef.current = null;
+          onRunningJobChange?.(targetChatId, false, null);
+        }
+      } catch {
+        activeStreamingChatIdRef.current = null;
+        setStreaming(false);
+      }
+    };
+
+    return {
+      onJobStarted: ({ jobId }) => {
+        if (activeChatIdRef.current !== targetChatId) return;
+        activeAttachedJobRef.current = jobId;
+        setStreamingJobId(jobId);
+        onRunningJobChange?.(targetChatId, true, {
+          id: jobId,
+          chatId: targetChatId,
+          userId: '',
+          modelId: '',
+          status: 'running',
+          partialContent: accumulated,
+          reasoning: '',
+          citations: liveCitations,
+          toolCalls: liveTools,
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          finishedAt: null,
+        });
+      },
+      onSnapshot: (job) => {
+        if (activeChatIdRef.current !== targetChatId) return;
+        accumulated = job.partialContent || '';
+        liveCitations.splice(0, liveCitations.length, ...(job.citations || []));
+        liveTools.splice(0, liveTools.length, ...(job.toolCalls || []));
+        setStreamingJobId(job.id);
+        setStreamingContent(accumulated);
+        setStreamingReasoning(job.reasoning || '');
+        setStreamingCitations([...liveCitations]);
+        setStreamingTools([...liveTools]);
+      },
+      onCitations: (cits) => {
+        if (activeChatIdRef.current !== targetChatId) return;
+        liveCitations.push(...cits);
+        setStreamingCitations([...liveCitations]);
+      },
+      onToolCall: (trace) => {
+        if (activeChatIdRef.current !== targetChatId) return;
+        liveTools.push(trace);
+        setStreamingTools([...liveTools]);
+      },
+      onReasoning: (r) => {
+        if (activeChatIdRef.current !== targetChatId) return;
+        setStreamingReasoning(r);
+      },
+      onDelta: (delta) => {
+        if (activeChatIdRef.current !== targetChatId) return;
+        accumulated += delta;
+        setStreamingContent(accumulated);
+      },
+      onDone: (assistantMsg) => {
+        onRunningJobChange?.(targetChatId, false, null);
+        if (activeChatIdRef.current !== targetChatId) return;
+        activeStreamingChatIdRef.current = null;
+        activeAttachedJobRef.current = null;
+        onMessagesChange((prev) =>
+          prev.some((m) => m.id === assistantMsg.id) ? prev : [...prev, assistantMsg]
+        );
+        setStreaming(false);
+        setStreamingJobId(null);
+        setStreamingContent('');
+        setStreamingReasoning('');
+        setStreamingCitations([]);
+        setStreamingTools([]);
+      },
+      onStopped: (payload) => {
+        onRunningJobChange?.(targetChatId, false, null);
+        if (activeChatIdRef.current !== targetChatId) return;
+        activeStreamingChatIdRef.current = null;
+        activeAttachedJobRef.current = null;
+        if (payload?.message) {
+          const savedMsg = payload.message;
+          onMessagesChange((prev) =>
+            prev.some((m) => m.id === savedMsg.id) ? prev : [...prev, savedMsg]
+          );
+        }
+        setStreaming(false);
+        setStreamingJobId(null);
+        setStoppingJob(false);
+        setStreamingContent('');
+        setStreamingReasoning('');
+        setStreamingCitations([]);
+        setStreamingTools([]);
+      },
+      onError: (errMsg) => {
+        onRunningJobChange?.(targetChatId, false, null);
+        if (activeChatIdRef.current !== targetChatId) return;
+        activeStreamingChatIdRef.current = null;
+        activeAttachedJobRef.current = null;
+        setError(errMsg);
+        setStreaming(false);
+        setStreamingJobId(null);
+      },
+      onStreamDisconnected: () => {
+        void recoverFromSnapshot();
+      },
+    };
+  };
+
+  // Reset UI stream reader when switching chats & auto-reattach to any active background job
+  useEffect(() => {
+    if (!chat) {
+      if (activeStreamingChatIdRef.current) return;
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
+      activeAttachedJobRef.current = null;
+      setStreaming(false);
+      setStreamingJobId(null);
+      setStreamingContent('');
+      setStreamingReasoning('');
+      setStreamingCitations([]);
+      setStreamingTools([]);
+      return;
+    }
+
+    const isAlreadyStreamingThisChat =
+      activeStreamingChatIdRef.current === chat.id &&
+      Boolean(streamAbortRef.current && !streamAbortRef.current.signal.aborted);
+
+    if (
+      isAlreadyStreamingThisChat &&
+      (!activeJob ||
+        activeAttachedJobRef.current === null ||
+        activeAttachedJobRef.current === activeJob.id)
+    ) {
+      return;
+    }
+
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    activeStreamingChatIdRef.current = null;
+    activeAttachedJobRef.current = null;
+
+    if (!activeJob || activeJob.chatId !== chat.id || activeJob.status !== 'running') {
+      setStreaming(false);
+      setStreamingJobId(null);
+      setStreamingContent('');
+      setStreamingReasoning('');
+      setStreamingCitations([]);
+      setStreamingTools([]);
+      if (failedJob && failedJob.chatId === chat.id && failedJob.status === 'failed' && failedJob.errorMessage) {
+        setError(failedJob.errorMessage);
+      }
+      return;
+    }
+
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    activeStreamingChatIdRef.current = chat.id;
+    activeAttachedJobRef.current = activeJob.id;
+    setError(null);
+    setStreaming(true);
+    setStreamingJobId(activeJob.id);
+    setStreamingContent(activeJob.partialContent || '');
+    setStreamingReasoning(activeJob.reasoning || '');
+    setStreamingCitations(activeJob.citations || []);
+    setStreamingTools(activeJob.toolCalls || []);
+
+    const handlers = createStreamHandlers(chat.id, {
+      accumulated: activeJob.partialContent || '',
+      citations: activeJob.citations || [],
+      tools: activeJob.toolCalls || [],
+    });
+
+    void api.attachChatJobStream(chat.id, activeJob.id, handlers, controller.signal);
+
+    return () => {
+      if (activeAttachedJobRef.current === activeJob.id) {
+        activeStreamingChatIdRef.current = null;
+        activeAttachedJobRef.current = null;
+      }
+      controller.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chat?.id, activeJob?.id, activeJob?.status, failedJob?.id, failedJob?.errorMessage]);
+
+  const handleFilesSelected = async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    const remainingSlots = Math.max(0, 5 - pendingAttachments.length);
+    if (remainingSlots === 0) {
+      setError('Maximum 5 attachments per message.');
+      return;
+    }
+
+    const batch = incoming.slice(0, remainingSlots);
+    setUploadingAttachments(true);
+    setError(null);
+    try {
+      const res = await api.uploadChatAttachments(batch);
+      setPendingAttachments((prev) => [...prev, ...res.attachments].slice(0, 5));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to upload attachment(s).');
+    } finally {
+      setUploadingAttachments(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleStopGeneration = async () => {
+    if (!chat || !streamingJobId || stoppingJob) return;
+    setStoppingJob(true);
+    try {
+      const res = await api.stopChatJob(chat.id, streamingJobId);
+      activeStreamingChatIdRef.current = null;
+      activeAttachedJobRef.current = null;
+      streamAbortRef.current?.abort();
+      onRunningJobChange?.(chat.id, false, null);
+      if (res.savedMessage) {
+        const savedMsg = res.savedMessage;
+        onMessagesChange((prev) =>
+          prev.some((m) => m.id === savedMsg.id) ? prev : [...prev, savedMsg]
+        );
+      }
+      setStreaming(false);
+      setStreamingJobId(null);
+      setStreamingContent('');
+      setStreamingReasoning('');
+      setStreamingCitations([]);
+      setStreamingTools([]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to stop generation.');
+    } finally {
+      setStoppingJob(false);
+    }
+  };
+
   const sendMessage = async (overridePrompt?: string) => {
     const text = (overridePrompt ?? input).trim();
-    if (!text || streaming || accessibleModels.length === 0) return;
+    const attachmentsToSend = overridePrompt ? [] : pendingAttachments;
+    if (
+      (!text && attachmentsToSend.length === 0) ||
+      streaming ||
+      uploadingAttachments ||
+      accessibleModels.length === 0
+    ) {
+      return;
+    }
 
     setError(null);
-    setInput('');
+    if (!overridePrompt) {
+      setInput('');
+      setPendingAttachments([]);
+    }
     setStreaming(true);
+    setStreamingJobId(null);
     setStreamingContent('');
     setStreamingReasoning('');
     setStreamingCitations([]);
@@ -333,60 +672,48 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
     try {
       const targetChat = chat || (await onCreateChatFirst());
-      let accumulated = '';
-      const liveCitations: RagCitation[] = [];
-      const liveTools: ToolCallTrace[] = [];
-
+      activeChatIdRef.current = targetChat.id;
+      activeStreamingChatIdRef.current = targetChat.id;
+      activeAttachedJobRef.current = null;
       const activeModel = selectedModelEntry?.id || targetChat.modelId;
       const activeProvider = selectedModelEntry?.providerId || targetChat.providerId;
 
+      streamAbortRef.current?.abort();
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
+
+      const baseHandlers = createStreamHandlers(targetChat.id);
       await api.streamCompletion(
         targetChat.id,
         {
           message: text,
+          attachments: attachmentsToSend,
           modelId: activeModel,
           providerId: activeProvider,
           modelParams: targetChat.modelParams || {},
           systemPrompt: targetChat.systemPrompt,
         },
         {
+          ...baseHandlers,
           onUserMessage: (userMsg, updatedTitle) => {
-            onMessagesChange((prev) => [...prev, userMsg]);
+            if (activeChatIdRef.current !== targetChat.id) return;
+            onMessagesChange((prev) =>
+              prev.some((m) => m.id === userMsg.id) ? prev : [...prev, userMsg]
+            );
             if (updatedTitle && updatedTitle !== targetChat.title) {
               onChatUpdated({ ...targetChat, title: updatedTitle });
             }
           },
-          onCitations: (cits) => {
-            liveCitations.push(...cits);
-            setStreamingCitations([...liveCitations]);
-          },
-          onToolCall: (trace) => {
-            liveTools.push(trace);
-            setStreamingTools([...liveTools]);
-          },
-          onReasoning: (r) => {
-            setStreamingReasoning(r);
-          },
-          onDelta: (delta) => {
-            accumulated += delta;
-            setStreamingContent(accumulated);
-          },
-          onDone: (assistantMsg) => {
-            onMessagesChange((prev) => [...prev, assistantMsg]);
-            setStreamingContent('');
-            setStreamingReasoning('');
-            setStreamingCitations([]);
-            setStreamingTools([]);
-          },
-          onError: (errMsg) => {
-            setError(errMsg);
-          },
-        }
+        },
+        controller.signal
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to complete request.');
-    } finally {
-      setStreaming(false);
+      if (!(err instanceof Error && err.name === 'AbortError')) {
+        activeStreamingChatIdRef.current = null;
+        activeAttachedJobRef.current = null;
+        setError(err instanceof Error ? err.message : 'Unable to complete request.');
+        setStreaming(false);
+      }
     }
   };
 
@@ -518,7 +845,37 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-white dark:bg-zinc-950">
+    <div
+      className="flex-1 flex flex-col min-h-0 bg-white dark:bg-zinc-950 relative"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          setIsDraggingFiles(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) {
+          setIsDraggingFiles(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDraggingFiles(false);
+        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+          void handleFilesSelected(e.dataTransfer.files);
+        }
+      }}
+    >
+      {isDraggingFiles && (
+        <div className="absolute inset-3 z-30 rounded-xl border-2 border-dashed border-blue-500 bg-blue-50/90 dark:bg-blue-950/80 flex items-center justify-center pointer-events-none">
+          <div className="text-center space-y-1">
+            <Paperclip className="w-6 h-6 mx-auto text-blue-600 dark:text-blue-400" />
+            <p className="text-sm font-medium text-blue-900 dark:text-blue-100">
+              Drop files or images to attach to this message
+            </p>
+          </div>
+        </div>
+      )}
       {/* Contextual Chat Controls Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-950">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -666,8 +1023,50 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
                   >
                     {isUser ? (
-                      <div className="max-w-[85%] rounded-2xl bg-slate-100 dark:bg-zinc-800/90 px-4 py-3 text-sm leading-relaxed text-slate-900 dark:text-zinc-100 whitespace-pre-wrap">
-                        {msg.content}
+                      <div className="max-w-[85%] space-y-2">
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="flex flex-wrap justify-end gap-2">
+                            {msg.attachments.map((att) =>
+                              att.kind === 'image' && att.dataUrl ? (
+                                <button
+                                  key={att.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setLightboxImage({ name: att.name, src: att.dataUrl! })
+                                  }
+                                  aria-label={`Preview attached image ${att.name}`}
+                                  className="group relative overflow-hidden rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-100 dark:bg-zinc-900 p-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                                >
+                                  <img
+                                    src={att.dataUrl}
+                                    alt={att.name}
+                                    referrerPolicy="no-referrer"
+                                    className="min-w-[72px] min-h-[56px] max-w-[260px] max-h-52 rounded-lg object-contain block transition-transform duration-150 group-hover:scale-[1.02]"
+                                  />
+                                </button>
+                              ) : (
+                                <div
+                                  key={att.id}
+                                  className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 px-3 py-2 text-xs text-slate-700 dark:text-zinc-200"
+                                >
+                                  <FileText className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                                  <div className="min-w-0">
+                                    <p className="font-medium truncate max-w-[180px]">{att.name}</p>
+                                    <p className="text-[11px] text-slate-500 dark:text-zinc-400 font-mono tabular-nums">
+                                      {formatAttachmentBytes(att.sizeBytes)}
+                                      {att.truncated ? ' · truncated' : ''}
+                                    </p>
+                                  </div>
+                                </div>
+                              )
+                            )}
+                          </div>
+                        )}
+                        {msg.content && (
+                          <div className="rounded-2xl bg-slate-100 dark:bg-zinc-800/90 px-4 py-3 text-sm leading-relaxed text-slate-900 dark:text-zinc-100 whitespace-pre-wrap">
+                            {msg.content}
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="w-full space-y-1">
@@ -800,9 +1199,27 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               })}
 
               {streaming && (
-                <article className="w-full space-y-2">
-                  <div className="text-xs font-medium text-slate-600 dark:text-zinc-400">
-                    {selectedModelEntry?.id || 'Assistant'} · Generating...
+                <article className="w-full space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-zinc-400">
+                    <span className="inline-flex items-center gap-2 font-medium">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400" />
+                      <span>
+                        {selectedModelEntry?.id || 'Assistant'} · Running in background — safe to
+                        close or reload
+                      </span>
+                    </span>
+                    {streamingJobId && (
+                      <button
+                        type="button"
+                        onClick={() => void handleStopGeneration()}
+                        disabled={stoppingJob}
+                        aria-label="Stop generating response"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1 text-xs font-medium text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Square className="w-3 h-3 fill-current" />
+                        <span>{stoppingJob ? 'Stopping...' : 'Stop'}</span>
+                      </button>
+                    )}
                   </div>
                   {streamingReasoning && renderReasoningBlock(streamingReasoning, 'live')}
                   {streamingTools.length > 0 && renderToolTraces(streamingTools, 'live')}
@@ -811,7 +1228,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamingContent}</ReactMarkdown>
                     </div>
                   ) : (
-                    <div className="h-5 w-40 rounded bg-slate-100 dark:bg-zinc-800 animate-pulse" />
+                    <div className="h-5 w-40 rounded bg-slate-100 dark:bg-zinc-800" />
                   )}
                   {streamingCitations.length > 0 && renderCitations(streamingCitations, 'live')}
                 </article>
@@ -839,9 +1256,105 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             e.preventDefault();
             void sendMessage();
           }}
-          className="max-w-3xl mx-auto"
+          className="max-w-3xl mx-auto space-y-2"
         >
+          {(pendingAttachments.length > 0 || uploadingAttachments) && (
+            <div className="flex flex-wrap items-center gap-2">
+              {pendingAttachments.map((att) =>
+                att.kind === 'image' && att.dataUrl ? (
+                  <div
+                    key={att.id}
+                    className="relative group flex items-center gap-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 p-1.5 pr-7"
+                  >
+                    <img
+                      src={att.dataUrl}
+                      alt={att.name}
+                      referrerPolicy="no-referrer"
+                      className="w-10 h-10 rounded-lg object-cover shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-slate-800 dark:text-zinc-200 truncate max-w-[140px]">
+                        {att.name}
+                      </p>
+                      <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                        {formatAttachmentBytes(att.sizeBytes)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                      }
+                      aria-label={`Remove ${att.name}`}
+                      className="absolute top-1.5 right-1.5 p-1 rounded-md text-slate-400 hover:text-slate-800 dark:hover:text-zinc-100 hover:bg-slate-200/70 dark:hover:bg-zinc-800 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    key={att.id}
+                    className="relative flex items-center gap-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 px-3 py-2 pr-8"
+                  >
+                    <FileText className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-slate-800 dark:text-zinc-200 truncate max-w-[160px]">
+                        {att.name}
+                      </p>
+                      <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                        {formatAttachmentBytes(att.sizeBytes)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                      }
+                      aria-label={`Remove ${att.name}`}
+                      className="absolute top-2 right-1.5 p-1 rounded-md text-slate-400 hover:text-slate-800 dark:hover:text-zinc-100 hover:bg-slate-200/70 dark:hover:bg-zinc-800 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )
+              )}
+              {uploadingAttachments && (
+                <div className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-zinc-400 px-2 py-1">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400" />
+                  <span>Processing attachments...</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept="image/*,.pdf,.txt,.md,.csv,.tsv,.json,.jsonl,.yaml,.yml,.xml,.html,.css,.js,.jsx,.ts,.tsx,.py,.sql,.log,.docx,.xlsx,.svg"
+            onChange={(e) => {
+              if (e.target.files) void handleFilesSelected(e.target.files);
+            }}
+            className="hidden"
+            aria-label="Upload files or images"
+          />
+
           <div className="flex items-end gap-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2 focus-within:ring-2 focus-within:ring-blue-600/30 focus-within:border-blue-600 transition-colors">
+            <button
+              type="button"
+              disabled={
+                streaming ||
+                uploadingAttachments ||
+                accessibleModels.length === 0 ||
+                pendingAttachments.length >= 5
+              }
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="Attach files or images"
+              title="Attach files or images (PDF, DOCX, XLSX, CSV, code, PNG, JPG, WebP)"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition-colors shrink-0 cursor-pointer"
+            >
+              <Paperclip className="w-4 h-4" />
+            </button>
             <label htmlFor="chat-composer" className="sr-only">
               Message prompt
             </label>
@@ -851,6 +1364,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               value={input}
               disabled={accessibleModels.length === 0}
               onChange={(e) => setInput(e.target.value)}
+              onPaste={(e) => {
+                const files = e.clipboardData?.files;
+                if (files && files.length > 0) {
+                  e.preventDefault();
+                  void handleFilesSelected(files);
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
@@ -860,15 +1380,20 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               placeholder={
                 accessibleModels.length === 0
                   ? 'No authorized models assigned yet...'
-                  : 'Send a message... (Shift+Enter for new line)'
+                  : 'Send a message, or attach / paste files & images... (Shift+Enter for new line)'
               }
-              className="flex-1 resize-none bg-transparent px-2.5 py-1.5 text-sm text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none max-h-48 disabled:opacity-50"
+              className="flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none max-h-48 disabled:opacity-50"
             />
             <button
               type="submit"
-              disabled={streaming || !input.trim() || accessibleModels.length === 0}
+              disabled={
+                streaming ||
+                uploadingAttachments ||
+                (!input.trim() && pendingAttachments.length === 0) ||
+                accessibleModels.length === 0
+              }
               aria-label="Send message"
-              className="flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white px-3.5 py-2 text-xs font-medium transition-colors shrink-0 cursor-pointer"
+              className="min-h-[40px] flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white px-4 py-2 text-xs font-medium transition-colors shrink-0 cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">Send</span>
@@ -876,6 +1401,40 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           </div>
         </form>
       </div>
+
+      {/* Image Lightbox Modal */}
+      {lightboxImage && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Preview ${lightboxImage.name}`}
+          onClick={() => setLightboxImage(null)}
+        >
+          <div
+            className="relative max-w-4xl max-h-[90vh] flex flex-col items-center gap-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between w-full text-xs text-slate-200 px-1">
+              <span className="truncate font-medium">{lightboxImage.name}</span>
+              <button
+                type="button"
+                onClick={() => setLightboxImage(null)}
+                aria-label="Close image preview"
+                className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={lightboxImage.src}
+              alt={lightboxImage.name}
+              referrerPolicy="no-referrer"
+              className="max-w-full max-h-[82vh] rounded-xl object-contain border border-slate-700 bg-slate-900"
+            />
+          </div>
+        </div>
+      )}
 
       {/* Model Parameters & System Prompt Modal */}
       {showParamsModal && (

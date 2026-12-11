@@ -7,7 +7,10 @@ import { parseOpenWebUIPythonTool } from '../lib/pythonToolEngine.ts';
 import { chunkText } from '../lib/ragEngine.ts';
 import { computeDeterministicEmbedding768 } from '../services/gemini.ts';
 import type {
+  ChatAttachment,
   ChatConversation,
+  ChatJobSnapshot,
+  ChatJobStatus,
   ChatMessage,
   DocumentChunk,
   KnowledgeCollection,
@@ -191,12 +194,34 @@ export function getDb(): DatabaseSync {
       chat_id TEXT NOT NULL,
       role TEXT NOT NULL,
       content TEXT NOT NULL,
+      attachments_json TEXT,
       model_id TEXT,
       citations_json TEXT,
       tool_calls_json TEXT,
       created_at TEXT NOT NULL,
       FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS chat_jobs (
+      id TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      model_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      partial_content TEXT NOT NULL DEFAULT '',
+      reasoning TEXT NOT NULL DEFAULT '',
+      citations_json TEXT NOT NULL DEFAULT '[]',
+      tool_calls_json TEXT NOT NULL DEFAULT '[]',
+      assistant_message_id TEXT,
+      error_message TEXT,
+      started_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      finished_at TEXT,
+      FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_jobs_chat_status ON chat_jobs(chat_id, status);
+    CREATE INDEX IF NOT EXISTS idx_chat_jobs_user_status ON chat_jobs(user_id, status);
 
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
@@ -215,6 +240,7 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'model_profiles', 'params_json', "TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, 'chats', 'skill_ids_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'chats', 'params_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, 'chat_messages', 'attachments_json', 'TEXT');
   ensureColumn(db, 'chat_messages', 'reasoning', 'TEXT');
   ensureColumn(db, 'chat_messages', 'governance_json', 'TEXT');
 
@@ -1272,6 +1298,9 @@ function mapMessage(row: Record<string, unknown>): ChatMessage {
     chatId: String(row.chat_id),
     role: row.role as 'user' | 'assistant' | 'system',
     content: String(row.content),
+    attachments: row.attachments_json
+      ? (JSON.parse(String(row.attachments_json)) as ChatAttachment[])
+      : undefined,
     reasoning: row.reasoning ? String(row.reasoning) : undefined,
     modelId: row.model_id ? String(row.model_id) : undefined,
     citations: row.citations_json ? (JSON.parse(String(row.citations_json)) as RagCitation[]) : undefined,
@@ -1422,6 +1451,7 @@ export function appendChatMessage(input: {
   chatId: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  attachments?: ChatAttachment[];
   reasoning?: string;
   modelId?: string;
   citations?: RagCitation[];
@@ -1435,6 +1465,7 @@ export function appendChatMessage(input: {
     chatId: input.chatId,
     role: input.role,
     content: input.content,
+    attachments: input.attachments && input.attachments.length > 0 ? input.attachments : undefined,
     reasoning: input.reasoning,
     modelId: input.modelId,
     citations: input.citations,
@@ -1443,13 +1474,14 @@ export function appendChatMessage(input: {
     createdAt: now,
   };
   db.prepare(
-    `INSERT INTO chat_messages (id, chat_id, role, content, reasoning, model_id, citations_json, tool_calls_json, governance_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO chat_messages (id, chat_id, role, content, attachments_json, reasoning, model_id, citations_json, tool_calls_json, governance_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     msg.id,
     msg.chatId,
     msg.role,
     msg.content,
+    msg.attachments ? JSON.stringify(msg.attachments) : null,
     msg.reasoning || null,
     msg.modelId || null,
     msg.citations ? JSON.stringify(msg.citations) : null,
@@ -1459,6 +1491,201 @@ export function appendChatMessage(input: {
   );
   db.prepare('UPDATE chats SET updated_at = ? WHERE id = ?').run(now, input.chatId);
   return msg;
+}
+
+export function getChatMessageById(messageId: string): ChatMessage | null {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(messageId) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapMessage(row) : null;
+}
+
+function mapChatJob(row: Record<string, unknown>): ChatJobSnapshot {
+  return {
+    id: String(row.id),
+    chatId: String(row.chat_id),
+    userId: String(row.user_id),
+    modelId: String(row.model_id),
+    status: row.status as ChatJobStatus,
+    partialContent: String(row.partial_content || ''),
+    reasoning: String(row.reasoning || ''),
+    citations: JSON.parse(String(row.citations_json || '[]')) as RagCitation[],
+    toolCalls: JSON.parse(String(row.tool_calls_json || '[]')) as ToolCallTrace[],
+    assistantMessageId: row.assistant_message_id ? String(row.assistant_message_id) : undefined,
+    errorMessage: row.error_message ? String(row.error_message) : undefined,
+    startedAt: String(row.started_at),
+    updatedAt: String(row.updated_at),
+    finishedAt: row.finished_at ? String(row.finished_at) : null,
+  };
+}
+
+export function createChatJobRecord(input: {
+  id: string;
+  chatId: string;
+  userId: string;
+  modelId: string;
+}): ChatJobSnapshot {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const job: ChatJobSnapshot = {
+    id: input.id,
+    chatId: input.chatId,
+    userId: input.userId,
+    modelId: input.modelId,
+    status: 'running',
+    partialContent: '',
+    reasoning: '',
+    citations: [],
+    toolCalls: [],
+    startedAt: now,
+    updatedAt: now,
+    finishedAt: null,
+  };
+  db.prepare(
+    `INSERT INTO chat_jobs (id, chat_id, user_id, model_id, status, partial_content, reasoning, citations_json, tool_calls_json, started_at, updated_at, finished_at)
+     VALUES (?, ?, ?, ?, 'running', '', '', '[]', '[]', ?, ?, NULL)`
+  ).run(job.id, job.chatId, job.userId, job.modelId, job.startedAt, job.updatedAt);
+  return job;
+}
+
+export function updateChatJobProgressRecord(
+  jobId: string,
+  patch: Partial<{
+    partialContent: string;
+    reasoning: string;
+    citations: RagCitation[];
+    toolCalls: ToolCallTrace[];
+  }>
+): void {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const fields: string[] = ['updated_at = ?'];
+  const values: Array<string> = [now];
+  if (patch.partialContent !== undefined) {
+    fields.push('partial_content = ?');
+    values.push(patch.partialContent);
+  }
+  if (patch.reasoning !== undefined) {
+    fields.push('reasoning = ?');
+    values.push(patch.reasoning);
+  }
+  if (patch.citations !== undefined) {
+    fields.push('citations_json = ?');
+    values.push(JSON.stringify(patch.citations));
+  }
+  if (patch.toolCalls !== undefined) {
+    fields.push('tool_calls_json = ?');
+    values.push(JSON.stringify(patch.toolCalls));
+  }
+  values.push(jobId);
+  db.prepare(`UPDATE chat_jobs SET ${fields.join(', ')} WHERE id = ? AND status = 'running'`).run(
+    ...values
+  );
+}
+
+export function finishChatJobRecord(
+  jobId: string,
+  input: {
+    status: 'completed' | 'failed' | 'stopped';
+    partialContent?: string;
+    reasoning?: string;
+    citations?: RagCitation[];
+    toolCalls?: ToolCallTrace[];
+    assistantMessageId?: string;
+    errorMessage?: string;
+  }
+): ChatJobSnapshot | null {
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE chat_jobs
+     SET status = ?,
+         partial_content = COALESCE(?, partial_content),
+         reasoning = COALESCE(?, reasoning),
+         citations_json = COALESCE(?, citations_json),
+         tool_calls_json = COALESCE(?, tool_calls_json),
+         assistant_message_id = COALESCE(?, assistant_message_id),
+         error_message = COALESCE(?, error_message),
+         updated_at = ?,
+         finished_at = ?
+     WHERE id = ?`
+  ).run(
+    input.status,
+    input.partialContent ?? null,
+    input.reasoning ?? null,
+    input.citations ? JSON.stringify(input.citations) : null,
+    input.toolCalls ? JSON.stringify(input.toolCalls) : null,
+    input.assistantMessageId ?? null,
+    input.errorMessage ?? null,
+    now,
+    now,
+    jobId
+  );
+  const row = db.prepare('SELECT * FROM chat_jobs WHERE id = ?').get(jobId) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapChatJob(row) : null;
+}
+
+export function getChatJobById(jobId: string, userId: string): ChatJobSnapshot | null {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT * FROM chat_jobs WHERE id = ? AND user_id = ?')
+    .get(jobId, userId) as Record<string, unknown> | undefined;
+  return row ? mapChatJob(row) : null;
+}
+
+export function getActiveChatJobForChat(chatId: string, userId: string): ChatJobSnapshot | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT * FROM chat_jobs
+       WHERE chat_id = ? AND user_id = ? AND status = 'running'
+       ORDER BY started_at DESC LIMIT 1`
+    )
+    .get(chatId, userId) as Record<string, unknown> | undefined;
+  return row ? mapChatJob(row) : null;
+}
+
+export function getLatestChatJobForChat(chatId: string, userId: string): ChatJobSnapshot | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT * FROM chat_jobs
+       WHERE chat_id = ? AND user_id = ?
+       ORDER BY started_at DESC LIMIT 1`
+    )
+    .get(chatId, userId) as Record<string, unknown> | undefined;
+  return row ? mapChatJob(row) : null;
+}
+
+export function listActiveChatJobsByUser(userId: string): ChatJobSnapshot[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT * FROM chat_jobs
+       WHERE user_id = ? AND status = 'running'
+       ORDER BY started_at DESC`
+    )
+    .all(userId) as Record<string, unknown>[];
+  return rows.map(mapChatJob);
+}
+
+export function markStaleRunningChatJobsFailed(): number {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const result = db
+    .prepare(
+      `UPDATE chat_jobs
+       SET status = 'failed',
+           error_message = COALESCE(error_message, 'Server restarted before AI completion finished.'),
+           updated_at = ?,
+           finished_at = ?
+       WHERE status = 'running'`
+    )
+    .run(now, now);
+  return Number(result.changes || 0);
 }
 
 const SAMPLE_PYTHON_TOOL_CODE = `import statistics

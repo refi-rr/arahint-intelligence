@@ -20,6 +20,7 @@ import { api, setAuthToken } from './services/api';
 import type {
   AccessibleModelEntry,
   ChatConversation,
+  ChatJobSnapshot,
   ChatMessage,
   FunctionRecord,
   KillSwitchState,
@@ -54,6 +55,9 @@ export default function App() {
   const [chats, setChats] = useState<ChatConversation[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [activeChatJob, setActiveChatJob] = useState<ChatJobSnapshot | null>(null);
+  const [failedChatJob, setFailedChatJob] = useState<ChatJobSnapshot | null>(null);
+  const [runningChatIds, setRunningChatIds] = useState<string[]>([]);
 
   const refreshModelsAndProfiles = useCallback(async () => {
     const [modelsRes, profilesRes] = await Promise.all([
@@ -95,14 +99,19 @@ export default function App() {
     setFunctions(fnRes.functions);
     setKillSwitch(govStatusRes.killSwitch);
     setChats(chatRes.chats);
+    setRunningChatIds((chatRes.activeJobs || []).map((j) => j.chatId));
     if (chatRes.chats.length > 0) {
       const firstId = chatRes.chats[0].id;
       setActiveChatId(firstId);
-      const { messages: initialMsgs } = await api.getChat(firstId);
+      const { messages: initialMsgs, activeJob, failedJob } = await api.getChat(firstId);
       setMessages(initialMsgs);
+      setActiveChatJob(activeJob || null);
+      setFailedChatJob(failedJob || null);
     } else {
       setActiveChatId(null);
       setMessages([]);
+      setActiveChatJob(null);
+      setFailedChatJob(null);
     }
   }, []);
 
@@ -169,6 +178,27 @@ export default function App() {
     return () => window.removeEventListener('resize', syncSidebarForViewport);
   }, []);
 
+  useEffect(() => {
+    if (!user || runningChatIds.length === 0) return;
+    const timer = setInterval(() => {
+      void api
+        .listChats()
+        .then(async (res) => {
+          setChats(res.chats);
+          const nextRunning = (res.activeJobs || []).map((j) => j.chatId);
+          setRunningChatIds(nextRunning);
+          if (activeChatId && activeChatJob?.status === 'running' && !nextRunning.includes(activeChatId)) {
+            const detail = await api.getChat(activeChatId);
+            setMessages(detail.messages);
+            setActiveChatJob(detail.activeJob || null);
+            setFailedChatJob(detail.failedJob || null);
+          }
+        })
+        .catch(() => {});
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [user, runningChatIds.length, activeChatId, activeChatJob?.status]);
+
   const handleAuthenticated = async (authedUser: PublicUser) => {
     setUser(authedUser);
     setNeedsSetup(false);
@@ -188,16 +218,28 @@ export default function App() {
     setFunctions([]);
     setKillSwitch(null);
     setActiveChatId(null);
+    setActiveChatJob(null);
+    setFailedChatJob(null);
+    setRunningChatIds([]);
     setActiveSection('chat');
     void refreshAuthStatus();
   };
 
   const handleSelectChat = async (chatId: string) => {
     setActiveChatId(chatId);
+    setActiveChatJob(null);
+    setFailedChatJob(null);
     try {
-      const { chat, messages: list } = await api.getChat(chatId);
+      const { chat, messages: list, activeJob, failedJob } = await api.getChat(chatId);
       setChats((prev) => prev.map((c) => (c.id === chat.id ? chat : c)));
       setMessages(list);
+      setActiveChatJob(activeJob || null);
+      setFailedChatJob(failedJob || null);
+      if (activeJob && activeJob.status === 'running') {
+        setRunningChatIds((prev) => (prev.includes(chatId) ? prev : [...prev, chatId]));
+      } else {
+        setRunningChatIds((prev) => prev.filter((id) => id !== chatId));
+      }
     } catch {
       // ignore
     }
@@ -214,6 +256,8 @@ export default function App() {
     setChats((prev) => [chat, ...prev]);
     setActiveChatId(chat.id);
     setMessages([]);
+    setActiveChatJob(null);
+    setFailedChatJob(null);
     return chat;
   };
 
@@ -298,6 +342,7 @@ export default function App() {
         onSelectSection={setActiveSection}
         chats={chats}
         activeChatId={activeChatId}
+        runningChatIds={runningChatIds}
         onSelectChat={(id) => void handleSelectChat(id)}
         onNewChat={() => void handleNewChat()}
         onRenameChat={handleRenameChat}
@@ -377,6 +422,8 @@ export default function App() {
             <ChatWorkspace
               chat={activeChat}
               messages={messages}
+              activeJob={activeChatJob}
+              failedJob={failedChatJob}
               accessibleModels={accessibleModels}
               actionFunctions={functions.filter((f) => f.enabled && f.type === 'action' && f.isGlobal)}
               onChatUpdated={(updated) =>
@@ -384,6 +431,19 @@ export default function App() {
               }
               onMessagesChange={setMessages}
               onCreateChatFirst={handleNewChat}
+              onRunningJobChange={(chatId, running, job) => {
+                setRunningChatIds((prev) =>
+                  running
+                    ? prev.includes(chatId)
+                      ? prev
+                      : [...prev, chatId]
+                    : prev.filter((id) => id !== chatId)
+                );
+                if (activeChatId === chatId) {
+                  setActiveChatJob(running ? job || null : null);
+                  if (running) setFailedChatJob(null);
+                }
+              }}
             />
           )}
 
