@@ -5,6 +5,9 @@ services:
       dockerfile: Dockerfile.backend
     container_name: arahint-backend
     restart: unless-stopped
+    dns:
+      - ${CUSTOM_DNS_PRIMARY:-1.1.1.1}
+      - ${CUSTOM_DNS_SECONDARY:-8.8.8.8}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -50,6 +53,9 @@ services:
         - VITE_API_BASE_URL=${VITE_API_BASE_URL:-}
     container_name: arahint-frontend
     restart: unless-stopped
+    dns:
+      - ${CUSTOM_DNS_PRIMARY:-1.1.1.1}
+      - ${CUSTOM_DNS_SECONDARY:-8.8.8.8}
     depends_on:
       arahint-backend:
         condition: service_healthy

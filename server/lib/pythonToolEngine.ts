@@ -681,10 +681,18 @@ def main():
         compile(source, "<opendeck_python_tool>", "exec")
         tree = ast.parse(source)
     except SyntaxError as se:
+        lines = source.splitlines()
+        total_lines = len(lines)
         line_hint = (se.text or "").strip()
-        msg = f"Python SyntaxError at line {se.lineno}: {se.msg}"
+        msg = f"Python SyntaxError at line {se.lineno} of {total_lines}: {se.msg}"
         if line_hint:
             msg += f" (near '{line_hint[:80]}')"
+        if lines and se.lineno:
+            start_ln = max(1, se.lineno - 2)
+            end_ln = min(total_lines, se.lineno + 1)
+            snippet = " | ".join(f"L{ln}: {lines[ln - 1].rstrip()[:80]}" for ln in range(start_ln, end_ln + 1))
+            if snippet:
+                msg += f" [{snippet}]"
         if "expected 'except' or 'finally'" in str(se.msg):
             msg += ". Check if your pasted script was truncated or has an unclosed try block."
         _host_sys.stdout.write(json.dumps({"ok": False, "error": msg}))
@@ -876,10 +884,18 @@ def main():
     try:
         code_obj = compile(source, "<opendeck_python_tool>", "exec")
     except SyntaxError as se:
+        lines = source.splitlines()
+        total_lines = len(lines)
         hint = (se.text or "").strip()
-        msg = f"SyntaxError: {se.msg} (line {se.lineno})"
+        msg = f"{se.msg} (line {se.lineno} of {total_lines})"
         if hint:
             msg += f" near '{hint[:80]}'"
+        if lines and se.lineno:
+            start_ln = max(1, se.lineno - 2)
+            end_ln = min(total_lines, se.lineno + 1)
+            snippet = " | ".join(f"L{ln}: {lines[ln - 1].rstrip()[:80]}" for ln in range(start_ln, end_ln + 1))
+            if snippet:
+                msg += f" [{snippet}]"
         if "expected 'except' or 'finally'" in str(se.msg):
             msg += " — stored script appears truncated or has an unclosed try block; edit & re-upload the full .py/.json tool."
         raise SyntaxError(msg)

@@ -193,15 +193,35 @@ test('executePythonToolIsolated supports __future__, warnings, logging, dataclas
   assert.equal(result.ssrf_blocked, true);
 });
 
-test('inspectAndValidatePythonTool fails loudly with line number on truncated try block SyntaxError and missing modules', async () => {
+test('inspectAndValidatePythonTool and executePythonToolIsolated report exact line count, context snippet, and single SyntaxError prefix on truncated try blocks', async () => {
   const truncatedTry = `class Tools:
     def fetch(self, symbol: str) -> dict:
         try:
-            x = symbol.upper()
+            raw = r.json()
 `;
   await assert.rejects(
     inspectAndValidatePythonTool(truncatedTry),
-    /SyntaxError at line/i
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      assert.match(msg, /Python SyntaxError at line 4 of 4: expected 'except' or 'finally' block/i);
+      assert.match(msg, /L4:\s+raw = r\.json\(\)/);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    executePythonToolIsolated({
+      source: truncatedTry,
+      entrypoint: 'fetch',
+      args: { symbol: 'BTCUSDT' },
+    }),
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      assert.doesNotMatch(msg, /SyntaxError:\s*SyntaxError:/);
+      assert.match(msg, /^SyntaxError: expected 'except' or 'finally' block \(line 4 of 4\) near 'raw = r\.json\(\)'/);
+      assert.match(msg, /L4:\s+raw = r\.json\(\)/);
+      return true;
+    }
   );
 
   const missingMod = `import non_existent_magic_pkg

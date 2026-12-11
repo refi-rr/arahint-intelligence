@@ -99,6 +99,10 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
   const [inspectingPy, setInspectingPy] = useState(false);
   const [pyModalError, setPyModalError] = useState<string | null>(null);
   const [savingPy, setSavingPy] = useState(false);
+  const [importedJsonBundle, setImportedJsonBundle] = useState<
+    Array<{ id: string; name: string; content: string; description?: string }>
+  >([]);
+  const [selectedBundleIndex, setSelectedBundleIndex] = useState(0);
   const pyFileInputRef = useRef<HTMLInputElement>(null);
 
   // Create Webhook Tool Modal
@@ -204,6 +208,8 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
     setPyMethods([]);
     setPyInspectInfo(null);
     setPyModalError(null);
+    setImportedJsonBundle([]);
+    setSelectedBundleIndex(0);
     setShowPythonModal(true);
   };
 
@@ -222,12 +228,29 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
     setPyMethods(tool.pythonEntrypoint ? [tool.pythonEntrypoint] : []);
     setPyInspectInfo(null);
     setPyModalError(null);
+    setImportedJsonBundle([]);
+    setSelectedBundleIndex(0);
     setShowPythonModal(true);
     void runInspectOnCode(code, tool.pythonEntrypoint || undefined, true);
   };
 
   const handleInspectPython = async (overrideEntrypoint?: string) => {
     await runInspectOnCode(pyCode, overrideEntrypoint ?? pyEntrypoint, true);
+  };
+
+  const applyImportedJsonEntry = async (
+    entry: { id: string; name: string; content: string; description?: string },
+    preserveExistingDescription = false
+  ) => {
+    const candidateId = entry.id.trim().replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
+    if (/^[a-zA-Z][a-zA-Z0-9_]{1,48}$/.test(candidateId)) {
+      setPyName(candidateId);
+    }
+    if (entry.description && (!preserveExistingDescription || !pyDescription.trim())) {
+      setPyDescription(entry.description.slice(0, 380));
+    }
+    setPyCode(entry.content);
+    await runInspectOnCode(entry.content, undefined, false);
   };
 
   const handleImportPythonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -238,31 +261,47 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
 
     try {
       const raw = await file.text();
-      let nextCode = raw;
       if (file.name.toLowerCase().endsWith('.json')) {
         const parsed = JSON.parse(raw) as unknown;
-        const entry = Array.isArray(parsed) ? parsed[0] : parsed;
-        if (!entry || typeof entry !== 'object' || typeof (entry as { content?: unknown }).content !== 'string') {
+        const rawEntries = Array.isArray(parsed) ? parsed : [parsed];
+        const validEntries = rawEntries
+          .filter(
+            (item): item is { id?: string; name?: string; content: string; meta?: { description?: string } } =>
+              Boolean(item) && typeof item === 'object' && typeof (item as { content?: unknown }).content === 'string'
+          )
+          .map((obj) => ({
+            id: String(obj.id || obj.name || '').trim(),
+            name: String(obj.name || obj.id || 'tool').trim(),
+            content: obj.content,
+            description: obj.meta?.description ? String(obj.meta.description) : undefined,
+          }));
+
+        if (validEntries.length === 0) {
           setPyModalError('OpenWebUI JSON export must contain a "content" Python source field.');
           return;
         }
-        const obj = entry as {
-          id?: string;
-          name?: string;
-          content: string;
-          meta?: { description?: string };
-        };
-        nextCode = obj.content;
-        const candidateId = (obj.id || '').trim().replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
-        if (/^[a-zA-Z][a-zA-Z0-9_]{1,48}$/.test(candidateId)) {
-          setPyName(candidateId);
+
+        const currentTarget = pyName.trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+        let matchedIdx = 0;
+        if (currentTarget) {
+          const foundIdx = validEntries.findIndex((item) => {
+            const normId = item.id.toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+            const normName = item.name.toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+            return normId === currentTarget || normName === currentTarget;
+          });
+          if (foundIdx >= 0) matchedIdx = foundIdx;
         }
-        if (obj.meta?.description && !pyDescription.trim()) {
-          setPyDescription(String(obj.meta.description).slice(0, 380));
-        }
+
+        setImportedJsonBundle(validEntries.length > 1 ? validEntries : []);
+        setSelectedBundleIndex(matchedIdx);
+        await applyImportedJsonEntry(validEntries[matchedIdx], true);
+        return;
       }
-      setPyCode(nextCode);
-      await runInspectOnCode(nextCode, undefined, false);
+
+      setImportedJsonBundle([]);
+      setSelectedBundleIndex(0);
+      setPyCode(raw);
+      await runInspectOnCode(raw, undefined, false);
     } catch (err) {
       setPyModalError(err instanceof Error ? err.message : 'Unable to read tool file.');
     }
@@ -643,6 +682,35 @@ export const ToolsManager: React.FC<ToolsManagerProps> = ({ user, tools, onRefre
                   />
                 </div>
               </div>
+
+              {importedJsonBundle.length > 1 && (
+                <div>
+                  <label
+                    htmlFor="py-bundle-tool"
+                    className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                  >
+                    Uploaded OpenWebUI JSON Bundle ({importedJsonBundle.length} tools found)
+                  </label>
+                  <select
+                    id="py-bundle-tool"
+                    value={selectedBundleIndex}
+                    onChange={(e) => {
+                      const idx = Number(e.target.value);
+                      const chosen = importedJsonBundle[idx];
+                      if (!chosen) return;
+                      setSelectedBundleIndex(idx);
+                      void applyImportedJsonEntry(chosen, false);
+                    }}
+                    className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs font-mono"
+                  >
+                    {importedJsonBundle.map((entry, idx) => (
+                      <option key={`${entry.id || entry.name}-${idx}`} value={idx}>
+                        {entry.id || entry.name} ({entry.content.split('\n').length} lines)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {pyMethods.length > 1 && (
                 <div>
