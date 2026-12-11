@@ -126,6 +126,23 @@ jobs:
             git reset --hard origin/main
             NEW=$(git rev-parse --short HEAD)
             touch .trivyignore
+            if [ -f .env ] && ! docker compose config >/dev/null 2>&1; then
+              TMP_ENV=$(mktemp)
+              awk '{
+                sub(/\r$/, "")
+                if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*="[^"]*$/) {
+                  sub(/[[:space:]]+$/, "")
+                  $0 = $0 "\""
+                } else if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*='\''[^'\'']*$/) {
+                  sub(/[[:space:]]+$/, "")
+                  $0 = $0 "'\''"
+                }
+                print
+              }' .env > "$TMP_ENV"
+              cat "$TMP_ENV" > .env
+              rm -f "$TMP_ENV"
+              echo ">> Repaired unterminated quote in .env"
+            fi
             docker compose build
             echo "PREV_COMMIT_HASH=$PREV"
             echo "NEW_COMMIT_HASH=$NEW"
