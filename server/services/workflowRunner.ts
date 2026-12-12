@@ -53,6 +53,7 @@ import {
   executeReadOnlyRedis,
   executeReadOnlyS3DataLake,
 } from './multiStackExecutor.ts';
+import { toPublicUser } from '../middleware/auth.ts';
 import { runProviderCompletion } from './providers.ts';
 
 function buildSkillsBlock(skills: SkillRecord[]): string {
@@ -78,6 +79,7 @@ function resolveActingUser(actorUserId?: string): UserRecord {
     role: 'admin',
     tenantId: null,
     allowedModelIds: [],
+    allowedMenus: null,
     createdAt: new Date().toISOString(),
   };
 }
@@ -134,15 +136,7 @@ export async function runHostWorkflow(params: {
     },
 
     async runDataSourceQuery({ mode, question, sourceId, query, endpointPath }) {
-      const publicUser = {
-        id: actor.id,
-        name: actor.name,
-        email: actor.email,
-        role: actor.role,
-        tenantId: actor.tenantId,
-        allowedModelIds: actor.allowedModelIds,
-        createdAt: actor.createdAt,
-      };
+      const publicUser = toPublicUser(actor);
       const dsActor = {
         userId: actor.id,
         email: actor.email,

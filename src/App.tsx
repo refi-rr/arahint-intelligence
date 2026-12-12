@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { AlertOctagon, Menu, Moon, PanelLeft, Sun } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AlertOctagon, Lock, Menu, Moon, PanelLeft, Sun } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { ConnectionsManager } from './components/ConnectionsManager';
@@ -18,6 +18,7 @@ import { WorkflowsManager } from './components/WorkflowsManager';
 import { DeploymentManager } from './components/DeploymentManager';
 import { useTheme } from './hooks/useTheme';
 import { api, setAuthToken } from './services/api';
+import { getEffectiveUserMenus } from './utils/menuConfig';
 import type {
   AccessibleModelEntry,
   ChatConversation,
@@ -69,7 +70,13 @@ export default function App() {
     setModelProfiles(profilesRes.profiles);
   }, []);
 
-  const loadWorkspaceData = useCallback(async () => {
+  const loadWorkspaceData = useCallback(async (targetUser?: PublicUser | null) => {
+    const menus = new Set(getEffectiveUserMenus(targetUser));
+    const userIsAdmin = targetUser?.role === 'admin';
+    const allowChat = !targetUser || userIsAdmin || menus.has('chat');
+    const allowKnowledge = !targetUser || userIsAdmin || menus.has('knowledge');
+    const allowTools = !targetUser || userIsAdmin || menus.has('tools');
+
     const [
       provRes,
       modelsRes,
@@ -81,16 +88,23 @@ export default function App() {
       govStatusRes,
       chatRes,
     ] = await Promise.all([
-      api.listProviders(),
-      api.listAccessibleModels(),
-      api.listModelProfiles(),
-      api.listCollections(),
-      api.listTools(),
-      api.listSkills(),
-      api.listFunctions(),
-      api.getGovernanceStatus(),
-      api.listChats(),
+      api.listProviders().catch(() => ({ providers: [] as PublicProvider[] })),
+      api.listAccessibleModels().catch(() => ({ models: [] as AccessibleModelEntry[] })),
+      api.listModelProfiles().catch(() => ({ profiles: [] as ModelProfile[] })),
+      allowKnowledge
+        ? api.listCollections().catch(() => ({ collections: [] as KnowledgeCollection[] }))
+        : Promise.resolve({ collections: [] as KnowledgeCollection[] }),
+      allowTools
+        ? api.listTools().catch(() => ({ tools: [] as ToolDefinition[] }))
+        : Promise.resolve({ tools: [] as ToolDefinition[] }),
+      api.listSkills().catch(() => ({ skills: [] as SkillRecord[] })),
+      api.listFunctions().catch(() => ({ functions: [] as FunctionRecord[] })),
+      api.getGovernanceStatus().catch(() => ({ killSwitch: null as KillSwitchState | null })),
+      allowChat
+        ? api.listChats().catch(() => ({ chats: [] as ChatConversation[], activeJobs: [] as ChatJobSnapshot[] }))
+        : Promise.resolve({ chats: [] as ChatConversation[], activeJobs: [] as ChatJobSnapshot[] }),
     ]);
+
     setProviders(provRes.providers);
     setAccessibleModels(modelsRes.models);
     setModelProfiles(profilesRes.profiles);
@@ -101,7 +115,7 @@ export default function App() {
     setKillSwitch(govStatusRes.killSwitch);
     setChats(chatRes.chats);
     setRunningChatIds((chatRes.activeJobs || []).map((j) => j.chatId));
-    if (chatRes.chats.length > 0) {
+    if (allowChat && chatRes.chats.length > 0) {
       const firstId = chatRes.chats[0].id;
       setActiveChatId(firstId);
       const { messages: initialMsgs, activeJob, failedJob } = await api.getChat(firstId);
@@ -127,7 +141,11 @@ export default function App() {
           const me = await api.getMe();
           if (me.user) {
             setUser(me.user);
-            await loadWorkspaceData();
+            const allowed = getEffectiveUserMenus(me.user);
+            if (allowed.length > 0) {
+              setActiveSection((prev) => (allowed.includes(prev) ? prev : allowed[0]));
+            }
+            await loadWorkspaceData(me.user);
           }
         } catch {
           // No active session cookie yet — render login form
@@ -146,7 +164,11 @@ export default function App() {
             const me = await api.getMe();
             if (me.user) {
               setUser(me.user);
-              await loadWorkspaceData();
+              const allowed = getEffectiveUserMenus(me.user);
+              if (allowed.length > 0) {
+                setActiveSection((prev) => (allowed.includes(prev) ? prev : allowed[0]));
+              }
+              await loadWorkspaceData(me.user);
             }
           } catch {
             // No active session cookie yet
@@ -217,11 +239,21 @@ export default function App() {
     return () => clearInterval(timer);
   }, [user, runningChatIds.length, activeChatId, activeChatJob?.status]);
 
+  const allowedMenus = useMemo(() => getEffectiveUserMenus(user), [user]);
+
+  useEffect(() => {
+    if (!user || allowedMenus.length === 0) return;
+    if (!allowedMenus.includes(activeSection)) {
+      setActiveSection(allowedMenus[0]);
+    }
+  }, [user, allowedMenus, activeSection]);
+
   const handleAuthenticated = async (authedUser: PublicUser) => {
     setUser(authedUser);
     setNeedsSetup(false);
-    setActiveSection('chat');
-    await loadWorkspaceData();
+    const allowed = getEffectiveUserMenus(authedUser);
+    setActiveSection(allowed[0] || 'chat');
+    await loadWorkspaceData(authedUser);
   };
 
   const handleSignOut = () => {
@@ -437,136 +469,155 @@ export default function App() {
         </header>
 
         <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
-          {activeSection === 'chat' && (
-            <ErrorBoundary title="Chat view encountered an error" resetKey={activeChatId}>
-              <ChatWorkspace
-                chat={activeChat}
-                messages={messages}
-                activeJob={activeChatJob}
-                failedJob={failedChatJob}
-                accessibleModels={accessibleModels}
-                actionFunctions={functions.filter((f) => f.enabled && f.type === 'action' && f.isGlobal)}
-                onChatUpdated={(updated) =>
-                  setChats((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
-                }
-                onMessagesChange={setMessages}
-                onCreateChatFirst={handleNewChat}
-                onRunningJobChange={(chatId, running, job) => {
-                  setRunningChatIds((prev) =>
-                    running
-                      ? prev.includes(chatId)
-                        ? prev
-                        : [...prev, chatId]
-                      : prev.filter((id) => id !== chatId)
-                  );
-                  if (activeChatId === chatId) {
-                    setActiveChatJob(running ? job || null : null);
-                    if (running) setFailedChatJob(null);
-                  }
-                }}
-              />
-            </ErrorBoundary>
+          {allowedMenus.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+              <div className="w-12 h-12 rounded-xl bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 flex items-center justify-center mb-4">
+                <Lock className="w-5 h-5 text-slate-500 dark:text-zinc-400" />
+              </div>
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-zinc-100">
+                No workspace menus are enabled for your account
+              </h2>
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-zinc-400 max-w-md">
+                Your workspace administrator has disabled menu access for your account. Contact your
+                administrator to enable the features you need.
+              </p>
+            </div>
+          ) : (
+            <>
+              {activeSection === 'chat' && allowedMenus.includes('chat') && (
+                <ErrorBoundary title="Chat view encountered an error" resetKey={activeChatId}>
+                  <ChatWorkspace
+                    chat={activeChat}
+                    messages={messages}
+                    activeJob={activeChatJob}
+                    failedJob={failedChatJob}
+                    accessibleModels={accessibleModels}
+                    actionFunctions={functions.filter((f) => f.enabled && f.type === 'action' && f.isGlobal)}
+                    onChatUpdated={(updated) =>
+                      setChats((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
+                    }
+                    onMessagesChange={setMessages}
+                    onCreateChatFirst={handleNewChat}
+                    onRunningJobChange={(chatId, running, job) => {
+                      setRunningChatIds((prev) =>
+                        running
+                          ? prev.includes(chatId)
+                            ? prev
+                            : [...prev, chatId]
+                          : prev.filter((id) => id !== chatId)
+                      );
+                      if (activeChatId === chatId) {
+                        setActiveChatJob(running ? job || null : null);
+                        if (running) setFailedChatJob(null);
+                      }
+                    }}
+                  />
+                </ErrorBoundary>
+              )}
+
+              {activeSection === 'workflows' && allowedMenus.includes('workflows') && (
+                <WorkflowsManager
+                  accessibleModels={accessibleModels}
+                  collections={collections}
+                  skills={skills}
+                />
+              )}
+
+              {activeSection === 'datasources' && allowedMenus.includes('datasources') && (
+                <DataConnectorsManager user={user} />
+              )}
+
+              {activeSection === 'models' && allowedMenus.includes('models') && (
+                <ModelsManager
+                  user={user}
+                  accessibleModels={accessibleModels}
+                  profiles={modelProfiles}
+                  providers={providers}
+                  collections={collections}
+                  tools={tools}
+                  skills={skills}
+                  onRefreshModels={refreshModelsAndProfiles}
+                  onRefreshProviders={async () => {
+                    const { providers: next } = await api.listProviders();
+                    setProviders(next);
+                    await refreshModelsAndProfiles();
+                  }}
+                />
+              )}
+
+              {activeSection === 'knowledge' && allowedMenus.includes('knowledge') && (
+                <KnowledgeManager
+                  user={user}
+                  collections={collections}
+                  onRefreshCollections={async () => {
+                    const { collections: next } = await api.listCollections();
+                    setCollections(next);
+                  }}
+                />
+              )}
+
+              {activeSection === 'tools' && allowedMenus.includes('tools') && (
+                <ToolsManager
+                  user={user}
+                  tools={tools}
+                  onRefreshTools={async () => {
+                    const { tools: next } = await api.listTools();
+                    setTools(next);
+                  }}
+                />
+              )}
+
+              {activeSection === 'extensions' && allowedMenus.includes('extensions') && (
+                <ExtensionsManager
+                  user={user}
+                  skills={skills}
+                  functions={functions}
+                  onRefreshSkills={async () => {
+                    const { skills: next } = await api.listSkills();
+                    setSkills(next);
+                  }}
+                  onRefreshFunctions={async () => {
+                    const { functions: next } = await api.listFunctions();
+                    setFunctions(next);
+                    await refreshModelsAndProfiles();
+                  }}
+                />
+              )}
+
+              {activeSection === 'governance' && allowedMenus.includes('governance') && (
+                <GovernanceManager
+                  user={user}
+                  providers={providers}
+                  accessibleModels={accessibleModels}
+                  onKillSwitchChanged={setKillSwitch}
+                />
+              )}
+
+              {activeSection === 'observability' && isAdmin && <ObservabilityManager />}
+
+              {activeSection === 'connections' && isAdmin && (
+                <ConnectionsManager
+                  providers={providers}
+                  onRefreshProviders={async () => {
+                    const { providers: next } = await api.listProviders();
+                    setProviders(next);
+                    await refreshModelsAndProfiles();
+                  }}
+                />
+              )}
+
+              {activeSection === 'tokens' && allowedMenus.includes('tokens') && (
+                <TokensManager
+                  user={user}
+                  accessibleModels={accessibleModels}
+                  providers={providers}
+                  profiles={modelProfiles}
+                />
+              )}
+
+              {activeSection === 'deployment' && isAdmin && <DeploymentManager />}
+            </>
           )}
-
-          {activeSection === 'workflows' && (
-            <WorkflowsManager
-              accessibleModels={accessibleModels}
-              collections={collections}
-              skills={skills}
-            />
-          )}
-
-          {activeSection === 'datasources' && <DataConnectorsManager user={user} />}
-
-          {activeSection === 'models' && (
-            <ModelsManager
-              user={user}
-              accessibleModels={accessibleModels}
-              profiles={modelProfiles}
-              providers={providers}
-              collections={collections}
-              tools={tools}
-              skills={skills}
-              onRefreshModels={refreshModelsAndProfiles}
-              onRefreshProviders={async () => {
-                const { providers: next } = await api.listProviders();
-                setProviders(next);
-                await refreshModelsAndProfiles();
-              }}
-            />
-          )}
-
-          {activeSection === 'knowledge' && (
-            <KnowledgeManager
-              user={user}
-              collections={collections}
-              onRefreshCollections={async () => {
-                const { collections: next } = await api.listCollections();
-                setCollections(next);
-              }}
-            />
-          )}
-
-          {activeSection === 'tools' && (
-            <ToolsManager
-              user={user}
-              tools={tools}
-              onRefreshTools={async () => {
-                const { tools: next } = await api.listTools();
-                setTools(next);
-              }}
-            />
-          )}
-
-          {activeSection === 'extensions' && (
-            <ExtensionsManager
-              user={user}
-              skills={skills}
-              functions={functions}
-              onRefreshSkills={async () => {
-                const { skills: next } = await api.listSkills();
-                setSkills(next);
-              }}
-              onRefreshFunctions={async () => {
-                const { functions: next } = await api.listFunctions();
-                setFunctions(next);
-                await refreshModelsAndProfiles();
-              }}
-            />
-          )}
-
-          {activeSection === 'governance' && (
-            <GovernanceManager
-              user={user}
-              providers={providers}
-              accessibleModels={accessibleModels}
-              onKillSwitchChanged={setKillSwitch}
-            />
-          )}
-
-          {activeSection === 'observability' && isAdmin && <ObservabilityManager />}
-
-          {activeSection === 'connections' && isAdmin && (
-            <ConnectionsManager
-              providers={providers}
-              onRefreshProviders={async () => {
-                const { providers: next } = await api.listProviders();
-                setProviders(next);
-                await refreshModelsAndProfiles();
-              }}
-            />
-          )}
-
-          {activeSection === 'tokens' && (
-            <TokensManager
-              user={user}
-              accessibleModels={accessibleModels}
-              providers={providers}
-              profiles={modelProfiles}
-            />
-          )}
-
-          {activeSection === 'deployment' && isAdmin && <DeploymentManager />}
         </main>
       </div>
 

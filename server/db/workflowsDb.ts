@@ -3,9 +3,11 @@ import { getDb } from './database.ts';
 import type {
   WorkflowEdge,
   WorkflowExecutionRecord,
+  WorkflowExecutionSummary,
   WorkflowNode,
   WorkflowNodeRun,
   WorkflowRecord,
+  WorkflowSummary,
 } from '../types.ts';
 
 export interface WorkflowTemplateDefinition {
@@ -483,7 +485,9 @@ export function ensureWorkflowsSchema(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_workflows_webhook_slug ON workflows(webhook_slug);
+    CREATE INDEX IF NOT EXISTS idx_workflows_owner_status_updated ON workflows(owner_id, status, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_workflow_exec_wf ON workflow_executions(workflow_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_workflow_exec_started ON workflow_executions(started_at DESC);
   `);
 
   const existing = db.prepare('SELECT COUNT(*) as c FROM workflows').get() as { c: number };
@@ -509,31 +513,106 @@ export function ensureWorkflowsSchema(): void {
   }
 }
 
-export function listWorkflows(user?: { id: string; role: string; tenantId: string | null }): Array<
+function mapWorkflowSummaryRow(row: Record<string, unknown>): WorkflowSummary {
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    tenantId: row.tenant_id ? String(row.tenant_id) : null,
+    name: String(row.name),
+    description: String(row.description || ''),
+    status: row.status === 'active' ? 'active' : 'draft',
+    webhookSlug: String(row.webhook_slug),
+    scheduleMinutes: Number(row.schedule_minutes || 0),
+    nodeCount: Number(row.node_count || 0),
+    executionCount: Number(row.exec_count || 0),
+    lastRunAt: row.last_run_at ? String(row.last_run_at) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapExecutionSummaryRow(row: Record<string, unknown>): WorkflowExecutionSummary {
+  return {
+    id: String(row.id),
+    workflowId: String(row.workflow_id),
+    workflowName: String(row.workflow_name),
+    triggeredBy: String(row.triggered_by),
+    triggerMode: (row.trigger_mode as WorkflowExecutionSummary['triggerMode']) || 'manual',
+    status: (row.status as WorkflowExecutionSummary['status']) || 'success',
+    errorMessage: row.error_message ? String(row.error_message) : null,
+    durationMs: Number(row.duration_ms || 0),
+    startedAt: String(row.started_at),
+    finishedAt: row.finished_at ? String(row.finished_at) : null,
+  };
+}
+
+/**
+ * Strictly lists ONLY workflows owned by the given user (for both admin and non-admin users).
+ */
+export function listWorkflows(user?: { id: string; role?: string; tenantId?: string | null }): Array<
   WorkflowRecord & { executionCount: number }
 > {
+  if (!user?.id) return [];
   const db = getDb();
-  const rows =
-    !user || user.role === 'admin'
-      ? (db
-          .prepare(
-            `SELECT w.*, (SELECT COUNT(*) FROM workflow_executions e WHERE e.workflow_id = w.id) AS exec_count
-             FROM workflows w ORDER BY CASE WHEN w.status = 'active' THEN 0 ELSE 1 END, w.updated_at DESC`
-          )
-          .all() as Array<Record<string, unknown>>)
-      : (db
-          .prepare(
-            `SELECT w.*, (SELECT COUNT(*) FROM workflow_executions e WHERE e.workflow_id = w.id) AS exec_count
-             FROM workflows w
-             WHERE w.owner_id = ? OR w.owner_id = 'system' OR (w.tenant_id IS NOT NULL AND w.tenant_id = ?)
-             ORDER BY CASE WHEN w.status = 'active' THEN 0 ELSE 1 END, w.updated_at DESC`
-          )
-          .all(user.id, user.tenantId) as Array<Record<string, unknown>>);
+  const rows = db
+    .prepare(
+      `SELECT w.*, COALESCE(ec.exec_count, 0) AS exec_count
+       FROM workflows w
+       LEFT JOIN (
+         SELECT workflow_id, COUNT(*) AS exec_count
+         FROM workflow_executions
+         GROUP BY workflow_id
+       ) ec ON ec.workflow_id = w.id
+       WHERE w.owner_id = ?
+       ORDER BY CASE WHEN w.status = 'active' THEN 0 ELSE 1 END, w.updated_at DESC`
+    )
+    .all(user.id) as Array<Record<string, unknown>>;
 
   return rows.map((r) => ({
     ...mapWorkflowRow(r),
     executionCount: Number(r.exec_count || 0),
   }));
+}
+
+/**
+ * Fast lightweight summary listing for Automation Studio initial load.
+ * Does NOT fetch or JSON.parse nodes_json, edges_json, or settings_json.
+ */
+export function listWorkflowSummariesForUser(userId: string): WorkflowSummary[] {
+  if (!userId) return [];
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT w.id, w.owner_id, w.tenant_id, w.name, w.description, w.status,
+              w.webhook_slug, w.schedule_minutes, w.last_run_at, w.created_at, w.updated_at,
+              COALESCE(json_array_length(w.nodes_json), 0) AS node_count,
+              COALESCE(ec.exec_count, 0) AS exec_count
+       FROM workflows w
+       LEFT JOIN (
+         SELECT workflow_id, COUNT(*) AS exec_count
+         FROM workflow_executions
+         GROUP BY workflow_id
+       ) ec ON ec.workflow_id = w.id
+       WHERE w.owner_id = ?
+       ORDER BY CASE WHEN w.status = 'active' THEN 0 ELSE 1 END, w.updated_at DESC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  return rows.map(mapWorkflowSummaryRow);
+}
+
+export function countWorkflowExecutionsForUser(userId: string): number {
+  if (!userId) return 0;
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS total
+       FROM workflow_executions e
+       INNER JOIN workflows w ON w.id = e.workflow_id
+       WHERE w.owner_id = ?`
+    )
+    .get(userId) as { total: number } | undefined;
+  return Number(row?.total || 0);
 }
 
 export function getWorkflowById(id: string): WorkflowRecord | null {
@@ -725,5 +804,97 @@ export function listWorkflowExecutions(
     : (db
         .prepare('SELECT * FROM workflow_executions ORDER BY started_at DESC LIMIT ?')
         .all(safeLimit) as Array<Record<string, unknown>>);
+  return rows.map(mapExecutionRow);
+}
+
+/**
+ * Strictly owner-scoped lightweight execution list (omits heavy input_json, output_json, node_runs_json).
+ */
+export function listWorkflowExecutionsSummaryForUser(
+  userId: string,
+  workflowId?: string,
+  limit = 40
+): WorkflowExecutionSummary[] {
+  if (!userId) return [];
+  const db = getDb();
+  const safeLimit = Math.min(Math.max(1, limit), 100);
+  const rows = workflowId
+    ? (db
+        .prepare(
+          `SELECT e.id, e.workflow_id, e.workflow_name, e.triggered_by, e.trigger_mode,
+                  e.status, e.error_message, e.duration_ms, e.started_at, e.finished_at
+           FROM workflow_executions e
+           INNER JOIN workflows w ON w.id = e.workflow_id
+           WHERE w.owner_id = ? AND e.workflow_id = ?
+           ORDER BY e.started_at DESC
+           LIMIT ?`
+        )
+        .all(userId, workflowId, safeLimit) as Array<Record<string, unknown>>)
+    : (db
+        .prepare(
+          `SELECT e.id, e.workflow_id, e.workflow_name, e.triggered_by, e.trigger_mode,
+                  e.status, e.error_message, e.duration_ms, e.started_at, e.finished_at
+           FROM workflow_executions e
+           INNER JOIN workflows w ON w.id = e.workflow_id
+           WHERE w.owner_id = ?
+           ORDER BY e.started_at DESC
+           LIMIT ?`
+        )
+        .all(userId, safeLimit) as Array<Record<string, unknown>>);
+  return rows.map(mapExecutionSummaryRow);
+}
+
+/**
+ * Strictly owner-scoped full execution detail fetch (used on-demand when inspecting a run).
+ */
+export function getWorkflowExecutionByIdForUser(
+  executionId: string,
+  userId: string
+): WorkflowExecutionRecord | null {
+  if (!executionId || !userId) return null;
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT e.*
+       FROM workflow_executions e
+       INNER JOIN workflows w ON w.id = e.workflow_id
+       WHERE e.id = ? AND w.owner_id = ?`
+    )
+    .get(executionId, userId) as Record<string, unknown> | undefined;
+  return row ? mapExecutionRow(row) : null;
+}
+
+/**
+ * Strictly owner-scoped full execution list (used when full payload is explicitly requested).
+ */
+export function listWorkflowExecutionsForUser(
+  userId: string,
+  workflowId?: string,
+  limit = 40
+): WorkflowExecutionRecord[] {
+  if (!userId) return [];
+  const db = getDb();
+  const safeLimit = Math.min(Math.max(1, limit), 100);
+  const rows = workflowId
+    ? (db
+        .prepare(
+          `SELECT e.*
+           FROM workflow_executions e
+           INNER JOIN workflows w ON w.id = e.workflow_id
+           WHERE w.owner_id = ? AND e.workflow_id = ?
+           ORDER BY e.started_at DESC
+           LIMIT ?`
+        )
+        .all(userId, workflowId, safeLimit) as Array<Record<string, unknown>>)
+    : (db
+        .prepare(
+          `SELECT e.*
+           FROM workflow_executions e
+           INNER JOIN workflows w ON w.id = e.workflow_id
+           WHERE w.owner_id = ?
+           ORDER BY e.started_at DESC
+           LIMIT ?`
+        )
+        .all(userId, safeLimit) as Array<Record<string, unknown>>);
   return rows.map(mapExecutionRow);
 }

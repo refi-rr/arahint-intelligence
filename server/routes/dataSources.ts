@@ -13,7 +13,7 @@ import {
 import { INTEGRATION_PRESETS } from '../lib/connectorGuards.ts';
 import { resolveSafeSqlitePath } from '../lib/readOnlySqlGuard.ts';
 import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
-import { requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { requireAdmin, requireAuth, requireMenuAccess } from '../middleware/auth.ts';
 import { runSmartDataQuery } from '../services/dataIntentRouter.ts';
 import {
   executeReadOnlyApiOnSource,
@@ -31,6 +31,7 @@ import {
 import type { DataSourceKind } from '../types.ts';
 
 export const dataSourcesRouter = Router();
+dataSourcesRouter.use(requireAuth(), requireMenuAccess('datasources'));
 
 const endpointDefSchema = z.object({
   path: z.string().trim().min(1).max(200),

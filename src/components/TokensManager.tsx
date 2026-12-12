@@ -5,17 +5,25 @@ import {
   Copy,
   FileCode2,
   KeyRound,
+  LayoutGrid,
   Lock,
   Plus,
+  RotateCcw,
   SlidersHorizontal,
   Trash2,
   UserPlus,
   X,
 } from 'lucide-react';
 import { api } from '../services/api';
+import {
+  CONFIGURABLE_NON_ADMIN_MENU_ITEMS,
+  DEFAULT_NON_ADMIN_MENU_IDS,
+  getMenuDisplayLabel,
+} from '../utils/menuConfig';
 import type {
   AccessibleModelEntry,
   ModelProfile,
+  NonAdminMenuId,
   PersonalAccessToken,
   PublicProvider,
   PublicUser,
@@ -86,6 +94,17 @@ export const TokensManager: React.FC<TokensManagerProps> = ({
   const [aclUser, setAclUser] = useState<PublicUser | null>(null);
   const [aclSelection, setAclSelection] = useState<string[]>([]);
 
+  // Admin: Global Non-Admin Menu Defaults & Per-User Menu Overrides
+  const [defaultNonAdminMenus, setDefaultNonAdminMenus] = useState<NonAdminMenuId[]>([
+    ...DEFAULT_NON_ADMIN_MENU_IDS,
+  ]);
+  const [savingDefaultMenus, setSavingDefaultMenus] = useState(false);
+  const [menuSavedBanner, setMenuSavedBanner] = useState<string | null>(null);
+  const [menuAclUser, setMenuAclUser] = useState<PublicUser | null>(null);
+  const [menuAclMode, setMenuAclMode] = useState<'default' | 'custom'>('default');
+  const [menuAclSelection, setMenuAclSelection] = useState<NonAdminMenuId[]>([]);
+  const [savingUserMenus, setSavingUserMenus] = useState(false);
+
   // Admin: Generate API Key form
   const [targetUserId, setTargetUserId] = useState<string>(user.id);
   const [keyLabel, setKeyLabel] = useState('');
@@ -121,9 +140,14 @@ export const TokensManager: React.FC<TokensManagerProps> = ({
       const tokRes = await api.listTokens();
       setTokens(tokRes.tokens);
       if (isAdmin) {
-        const [tenRes, usrRes] = await Promise.all([api.listTenants(), api.listAdminUsers()]);
+        const [tenRes, usrRes, menuRes] = await Promise.all([
+          api.listTenants(),
+          api.listAdminUsers(),
+          api.getNonAdminDefaultMenus(),
+        ]);
         setTenants(tenRes.tenants);
         setUsers(usrRes.users);
+        setDefaultNonAdminMenus(menuRes.menus);
         if (!newUserTenantId && tenRes.tenants[0]) {
           setNewUserTenantId(tenRes.tenants[0].id);
         }
@@ -234,6 +258,49 @@ export const TokensManager: React.FC<TokensManagerProps> = ({
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update model permissions.');
+    }
+  };
+
+  const toggleDefaultNonAdminMenu = (menuId: NonAdminMenuId) => {
+    setDefaultNonAdminMenus((prev) =>
+      prev.includes(menuId) ? prev.filter((id) => id !== menuId) : [...prev, menuId]
+    );
+  };
+
+  const handleSaveDefaultNonAdminMenus = async (overrideList?: NonAdminMenuId[]) => {
+    setError(null);
+    setMenuSavedBanner(null);
+    setSavingDefaultMenus(true);
+    try {
+      const targetMenus = overrideList ?? defaultNonAdminMenus;
+      const res = await api.updateNonAdminDefaultMenus(targetMenus);
+      setDefaultNonAdminMenus(res.menus);
+      setMenuSavedBanner(
+        `Default menus updated (${res.menus.length} menu${res.menus.length === 1 ? '' : 's'} enabled for non-admin users).`
+      );
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update default non-admin menus.');
+    } finally {
+      setSavingDefaultMenus(false);
+    }
+  };
+
+  const handleSaveUserMenus = async () => {
+    if (!menuAclUser) return;
+    setError(null);
+    setSavingUserMenus(true);
+    try {
+      await api.updateUserAllowedMenus(
+        menuAclUser.id,
+        menuAclMode === 'default' ? null : menuAclSelection
+      );
+      setMenuAclUser(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update user menu permissions.');
+    } finally {
+      setSavingUserMenus(false);
     }
   };
 
@@ -578,9 +645,96 @@ export const TokensManager: React.FC<TokensManagerProps> = ({
               </div>
             </section>
 
+            {/* Default Non-Admin Menu Visibility Controls */}
+            <section
+              aria-labelledby="non-admin-menu-defaults-heading"
+              className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/50 dark:bg-zinc-900/40 p-5 space-y-4"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2
+                    id="non-admin-menu-defaults-heading"
+                    className="text-sm font-semibold text-slate-900 dark:text-zinc-100 flex items-center gap-2"
+                  >
+                    <LayoutGrid className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <span>Non-Admin Workspace Menu Access</span>
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
+                    Enable or disable sidebar menus for non-admin users globally. Individual users
+                    can also be customized below.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingDefaultMenus}
+                    onClick={() => void handleSaveDefaultNonAdminMenus([...DEFAULT_NON_ADMIN_MENU_IDS])}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200 cursor-pointer disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reset to Default (6)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingDefaultMenus}
+                    onClick={() => void handleSaveDefaultNonAdminMenus()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{savingDefaultMenus ? 'Saving...' : 'Save Menu Defaults'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {menuSavedBanner && (
+                <div className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200">
+                  {menuSavedBanner}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {CONFIGURABLE_NON_ADMIN_MENU_ITEMS.map((item) => {
+                  const enabled = defaultNonAdminMenus.includes(item.id);
+                  return (
+                    <label
+                      key={item.id}
+                      className={`flex items-start gap-2.5 rounded-lg border p-3 transition-colors cursor-pointer ${
+                        enabled
+                          ? 'border-blue-300 dark:border-blue-800 bg-white dark:bg-zinc-900'
+                          : 'border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/50 opacity-80'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={enabled}
+                        onChange={() => toggleDefaultNonAdminMenu(item.id)}
+                        aria-label={`Enable ${item.label} for non-admin users`}
+                        className="mt-0.5 rounded border-slate-300 text-blue-600"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
+                            {item.label}
+                          </span>
+                          {item.defaultEnabled && (
+                            <span className="text-[10px] font-medium text-slate-500 dark:text-zinc-400">
+                              · Default
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-zinc-400">
+                          {item.description}
+                        </p>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </section>
+
             <section className="space-y-3">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                Users &amp; Per-User Model Access Control ({users.length})
+                Users &amp; Per-User Access Control ({users.length})
               </h2>
               <div className="rounded-xl border border-slate-200 dark:border-zinc-800 overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
@@ -589,67 +743,109 @@ export const TokensManager: React.FC<TokensManagerProps> = ({
                       <th className="py-2.5 px-4 font-medium">User</th>
                       <th className="py-2.5 px-3 font-medium">Tenant</th>
                       <th className="py-2.5 px-3 font-medium">Role</th>
+                      <th className="py-2.5 px-3 font-medium">Allowed Menus</th>
                       <th className="py-2.5 px-3 font-medium">Allowed Models</th>
                       <th className="py-2.5 px-4 font-medium text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200/80 dark:divide-zinc-800">
-                    {users.map((u) => (
-                      <tr key={u.id}>
-                        <td className="py-3 px-4">
-                          <p className="font-medium text-slate-900 dark:text-zinc-100">{u.name}</p>
-                          <p className="text-[11px] text-slate-500 dark:text-zinc-400">{u.email}</p>
-                        </td>
-                        <td className="py-3 px-3 text-slate-600 dark:text-zinc-400">
-                          {u.tenantName || 'Default'}
-                        </td>
-                        <td className="py-3 px-3">
-                          <select
-                            value={u.role}
-                            disabled={u.id === user.id}
-                            aria-label={`Role for ${u.email}`}
-                            onChange={(e) => void handleRoleChange(u.id, e.target.value as UserRole)}
-                            className="rounded border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-xs"
-                          >
-                            <option value="admin">admin</option>
-                            <option value="user">user</option>
-                          </select>
-                        </td>
-                        <td className="py-3 px-3 font-mono text-[11px] text-slate-600 dark:text-zinc-300">
-                          {u.role === 'admin'
-                            ? 'All models (Admin)'
-                            : u.allowedModelIds.length > 0
-                              ? u.allowedModelIds.join(', ')
-                              : 'None assigned'}
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
-                          {u.role !== 'admin' && (
+                    {users.map((u) => {
+                      const effectiveMenus = (u.allowedMenus || defaultNonAdminMenus) as NonAdminMenuId[];
+                      const isCustomMenus = u.role !== 'admin' && Array.isArray(u.customAllowedMenus);
+                      return (
+                        <tr key={u.id}>
+                          <td className="py-3 px-4">
+                            <p className="font-medium text-slate-900 dark:text-zinc-100">{u.name}</p>
+                            <p className="text-[11px] text-slate-500 dark:text-zinc-400">{u.email}</p>
+                          </td>
+                          <td className="py-3 px-3 text-slate-600 dark:text-zinc-400">
+                            {u.tenantName || 'Default'}
+                          </td>
+                          <td className="py-3 px-3">
+                            <select
+                              value={u.role}
+                              disabled={u.id === user.id}
+                              aria-label={`Role for ${u.email}`}
+                              onChange={(e) => void handleRoleChange(u.id, e.target.value as UserRole)}
+                              className="rounded border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-xs"
+                            >
+                              <option value="admin">admin</option>
+                              <option value="user">user</option>
+                            </select>
+                          </td>
+                          <td className="py-3 px-3 text-[11px] text-slate-600 dark:text-zinc-300">
+                            {u.role === 'admin' ? (
+                              <span>All menus (Admin)</span>
+                            ) : (
+                              <div>
+                                <span className="font-medium text-slate-800 dark:text-zinc-200">
+                                  {isCustomMenus
+                                    ? `Custom (${effectiveMenus.length})`
+                                    : `Default (${effectiveMenus.length})`}
+                                </span>
+                                <p className="text-[10px] text-slate-500 dark:text-zinc-400 max-w-[200px] truncate">
+                                  {effectiveMenus.length > 0
+                                    ? effectiveMenus.map((m) => getMenuDisplayLabel(m)).join(', ')
+                                    : 'No menus enabled'}
+                                </p>
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 font-mono text-[11px] text-slate-600 dark:text-zinc-300">
+                            {u.role === 'admin'
+                              ? 'All models (Admin)'
+                              : u.allowedModelIds.length > 0
+                                ? u.allowedModelIds.join(', ')
+                                : 'None assigned'}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap space-x-1.5">
+                            {u.role !== 'admin' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setMenuAclUser(u);
+                                    if (Array.isArray(u.customAllowedMenus)) {
+                                      setMenuAclMode('custom');
+                                      setMenuAclSelection([...u.customAllowedMenus]);
+                                    } else {
+                                      setMenuAclMode('default');
+                                      setMenuAclSelection([...defaultNonAdminMenus]);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-zinc-700 px-2.5 py-1 text-xs text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 cursor-pointer"
+                                >
+                                  <LayoutGrid className="w-3 h-3" />
+                                  <span>Menus</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAclUser(u);
+                                    setAclSelection(u.allowedModelIds);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-zinc-700 px-2.5 py-1 text-xs text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 cursor-pointer"
+                                >
+                                  <SlidersHorizontal className="w-3 h-3" />
+                                  <span>Models ACL</span>
+                                </button>
+                              </>
+                            )}
                             <button
                               type="button"
                               onClick={() => {
-                                setAclUser(u);
-                                setAclSelection(u.allowedModelIds);
+                                setTargetUserId(u.id);
+                                setActiveTab('keys');
                               }}
-                              className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-zinc-700 px-2.5 py-1 text-xs text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded border border-blue-200 dark:border-blue-800 px-2.5 py-1 text-xs text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40 cursor-pointer"
                             >
-                              <SlidersHorizontal className="w-3 h-3" />
-                              <span>Models ACL</span>
+                              <KeyRound className="w-3 h-3" />
+                              <span>Mint Key</span>
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setTargetUserId(u.id);
-                              setActiveTab('keys');
-                            }}
-                            className="inline-flex items-center gap-1 rounded border border-blue-200 dark:border-blue-800 px-2.5 py-1 text-xs text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40 cursor-pointer"
-                          >
-                            <KeyRound className="w-3 h-3" />
-                            <span>Mint Key</span>
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1341,6 +1537,133 @@ export const TokensManager: React.FC<TokensManagerProps> = ({
                 className="rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-xs font-medium cursor-pointer"
               >
                 Save Permissions
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Configure Per-User Menu Access */}
+      {menuAclUser && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="menu-acl-modal-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2
+                  id="menu-acl-modal-title"
+                  className="font-display text-base font-semibold text-slate-900 dark:text-zinc-100"
+                >
+                  User Menu Access
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400">
+                  {menuAclUser.name} ({menuAclUser.email})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMenuAclUser(null)}
+                aria-label="Close modal"
+                className="p-1.5 rounded text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuAclMode('default');
+                  setMenuAclSelection([...defaultNonAdminMenus]);
+                }}
+                className={`rounded-lg border px-3 py-2 text-xs font-medium text-left cursor-pointer ${
+                  menuAclMode === 'default'
+                    ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                    : 'border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300'
+                }`}
+              >
+                Use Workspace Default
+                <span className="block text-[10px] font-normal opacity-80">
+                  Inherits {defaultNonAdminMenus.length} enabled menus
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMenuAclMode('custom')}
+                className={`rounded-lg border px-3 py-2 text-xs font-medium text-left cursor-pointer ${
+                  menuAclMode === 'custom'
+                    ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                    : 'border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300'
+                }`}
+              >
+                Custom Menus
+                <span className="block text-[10px] font-normal opacity-80">
+                  Override for this user
+                </span>
+              </button>
+            </div>
+
+            <div className="space-y-1.5 max-h-64 overflow-y-auto rounded-lg border border-slate-200 dark:border-zinc-800 p-3">
+              {CONFIGURABLE_NON_ADMIN_MENU_ITEMS.map((item) => {
+                const checked =
+                  menuAclMode === 'default'
+                    ? defaultNonAdminMenus.includes(item.id)
+                    : menuAclSelection.includes(item.id);
+                return (
+                  <label
+                    key={item.id}
+                    className={`flex items-start gap-2.5 py-1 text-xs ${
+                      menuAclMode === 'default'
+                        ? 'opacity-65 cursor-not-allowed'
+                        : 'text-slate-700 dark:text-zinc-300 cursor-pointer'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={menuAclMode === 'default'}
+                      checked={checked}
+                      onChange={() => {
+                        setMenuAclSelection((prev) =>
+                          prev.includes(item.id)
+                            ? prev.filter((id) => id !== item.id)
+                            : [...prev, item.id]
+                        );
+                      }}
+                      className="mt-0.5 rounded border-slate-300 text-blue-600"
+                    />
+                    <div className="min-w-0">
+                      <span className="font-medium text-slate-900 dark:text-zinc-100">
+                        {item.label}
+                      </span>
+                      <p className="text-[10px] text-slate-500 dark:text-zinc-400">
+                        {item.description}
+                      </p>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setMenuAclUser(null)}
+                className="rounded-lg border border-slate-200 dark:border-zinc-700 px-4 py-2 text-xs font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingUserMenus}
+                onClick={() => void handleSaveUserMenus()}
+                className="rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-xs font-medium cursor-pointer disabled:opacity-50"
+              >
+                {savingUserMenus ? 'Saving...' : 'Save Menu Access'}
               </button>
             </div>
           </div>

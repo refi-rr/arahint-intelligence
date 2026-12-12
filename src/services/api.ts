@@ -17,6 +17,7 @@ import type {
   KnowledgeDocument,
   ModelParameters,
   ModelProfile,
+  NonAdminMenuId,
   OpenWebUIFunctionType,
   PersonalAccessToken,
   PgVectorRuntimeSettings,
@@ -40,8 +41,10 @@ import type {
   UserRole,
   WorkflowEdge,
   WorkflowExecutionRecord,
+  WorkflowExecutionSummary,
   WorkflowNode,
   WorkflowRecord,
+  WorkflowSummary,
   WorkflowTemplateSummary,
 } from '../types';
 
@@ -319,6 +322,25 @@ export const api = {
     request<{ user: PublicUser }>(`/api/v1/admin/users/${encodeURIComponent(userId)}/models`, {
       method: 'PATCH',
       body: JSON.stringify({ allowedModelIds }),
+    }),
+
+  getNonAdminDefaultMenus: () =>
+    request<{
+      menus: NonAdminMenuId[];
+      defaults: NonAdminMenuId[];
+      configurable: NonAdminMenuId[];
+    }>('/api/v1/admin/settings/non-admin-menus'),
+
+  updateNonAdminDefaultMenus: (menus: NonAdminMenuId[]) =>
+    request<{ menus: NonAdminMenuId[] }>('/api/v1/admin/settings/non-admin-menus', {
+      method: 'PUT',
+      body: JSON.stringify({ menus }),
+    }),
+
+  updateUserAllowedMenus: (userId: string, allowedMenus: NonAdminMenuId[] | null) =>
+    request<{ user: PublicUser }>(`/api/v1/admin/users/${encodeURIComponent(userId)}/menus`, {
+      method: 'PATCH',
+      body: JSON.stringify({ allowedMenus }),
     }),
 
   updateUserRole: (userId: string, role: UserRole) =>
@@ -949,10 +971,23 @@ export const api = {
       '/api/workflows'
     ),
 
-  getWorkflow: (id: string) =>
-    request<{ workflow: WorkflowRecord; executions: WorkflowExecutionRecord[] }>(
-      `/api/workflows/${encodeURIComponent(id)}`
-    ),
+  listWorkflowsSummary: (selectedId?: string) => {
+    const qs = new URLSearchParams({ summary: '1' });
+    if (selectedId) qs.set('selectedId', selectedId);
+    return request<{
+      workflows: WorkflowSummary[];
+      initialWorkflow: WorkflowRecord | null;
+      templates: WorkflowTemplateSummary[];
+      totalExecutionCount: number;
+    }>(`/api/workflows?${qs.toString()}`);
+  },
+
+  getWorkflow: (id: string, options?: { includeExecutions?: boolean }) => {
+    const suffix = options?.includeExecutions === false ? '?includeExecutions=0' : '';
+    return request<{ workflow: WorkflowRecord; executions: WorkflowExecutionSummary[] }>(
+      `/api/workflows/${encodeURIComponent(id)}${suffix}`
+    );
+  },
 
   createWorkflow: (payload: {
     name?: string;
@@ -1013,6 +1048,19 @@ export const api = {
       workflowId
         ? `/api/workflows/${encodeURIComponent(workflowId)}/executions`
         : '/api/workflows/executions'
+    ),
+
+  listWorkflowExecutionsSummary: (workflowId?: string, limit = 40) => {
+    const qs = new URLSearchParams({ summary: '1', limit: String(limit) });
+    const base = workflowId
+      ? `/api/workflows/${encodeURIComponent(workflowId)}/executions`
+      : '/api/workflows/executions';
+    return request<{ executions: WorkflowExecutionSummary[] }>(`${base}?${qs.toString()}`);
+  },
+
+  getWorkflowExecutionDetail: (executionId: string) =>
+    request<{ execution: WorkflowExecutionRecord }>(
+      `/api/workflows/executions/${encodeURIComponent(executionId)}`
     ),
 
   // Chats

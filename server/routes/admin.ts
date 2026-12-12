@@ -9,17 +9,26 @@ import {
   findTenantBySlug,
   findUserByEmail,
   findUserById,
+  getDefaultNonAdminMenus,
   listAllTokensWithUsers,
   listTenants,
   listTokensByUser,
   listUsers,
   revokePersonalAccessToken,
+  setDefaultNonAdminMenus,
+  updateUserAllowedMenus,
   updateUserAllowedModels,
   updateUserRole,
 } from '../db/database.ts';
+import {
+  CONFIGURABLE_NON_ADMIN_MENUS,
+  DEFAULT_NON_ADMIN_MENUS,
+  resolveEffectiveMenus,
+  sanitizeNonAdminMenus,
+} from '../lib/accessControl.ts';
 import { generatePersonalAccessToken, hashPassword } from '../lib/authCrypto.ts';
 import { requireAdmin, requireAuth, toPublicUser } from '../middleware/auth.ts';
-import type { TokenScope } from '../types.ts';
+import type { NonAdminMenuId, TokenScope } from '../types.ts';
 
 export const adminRouter = Router();
 
@@ -47,6 +56,7 @@ const createTenantSchema = z.object({
       password: z.string().min(8).max(128),
       role: z.enum(['admin', 'user']).optional().default('user'),
       allowedModelIds: z.array(z.string().trim().min(1)).optional().default([]),
+      allowedMenus: z.array(z.string().trim().min(1)).nullable().optional(),
       generateApiKey: z.boolean().optional().default(false),
       apiKeyName: z.string().trim().min(2).max(64).optional(),
       scopes: z.array(z.enum(VALID_SCOPES)).optional(),
@@ -62,6 +72,7 @@ const createUserSchema = z.object({
   password: z.string().min(8, 'Password must be at least 8 characters').max(128),
   role: z.enum(['admin', 'user']).optional().default('user'),
   allowedModelIds: z.array(z.string().trim().min(1)).optional().default([]),
+  allowedMenus: z.array(z.string().trim().min(1)).nullable().optional(),
   generateApiKey: z.boolean().optional().default(false),
   apiKeyName: z.string().trim().min(2).max(64).optional(),
   scopes: z.array(z.enum(VALID_SCOPES)).optional(),
@@ -70,6 +81,14 @@ const createUserSchema = z.object({
 
 const updateModelsSchema = z.object({
   allowedModelIds: z.array(z.string().trim().min(1).max(120)),
+});
+
+const updateNonAdminDefaultMenusSchema = z.object({
+  menus: z.array(z.string().trim().min(1).max(40)),
+});
+
+const updateUserMenusSchema = z.object({
+  allowedMenus: z.array(z.string().trim().min(1).max(40)).nullable(),
 });
 
 const generateUserKeySchema = z.object({
@@ -140,6 +159,10 @@ adminRouter.post('/tenants', (req, res) => {
       role: iu.role,
       passwordHash: hashPassword(iu.password),
       allowedModelIds: iu.allowedModelIds,
+      allowedMenus:
+        iu.allowedMenus === undefined || iu.allowedMenus === null
+          ? null
+          : sanitizeNonAdminMenus(iu.allowedMenus),
     });
     createdUser = toPublicUser(userRec);
 
@@ -201,13 +224,33 @@ adminRouter.delete('/tenants/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-// --- Users & Per-User Model ACL ---
+// --- Workspace Default Non-Admin Menus ---
+adminRouter.get('/settings/non-admin-menus', (_req, res) => {
+  res.json({
+    menus: getDefaultNonAdminMenus(),
+    defaults: [...DEFAULT_NON_ADMIN_MENUS],
+    configurable: [...CONFIGURABLE_NON_ADMIN_MENUS],
+  });
+});
+
+adminRouter.put('/settings/non-admin-menus', (req, res) => {
+  const parsed = updateNonAdminDefaultMenusSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid menus list.' });
+    return;
+  }
+  const menus = setDefaultNonAdminMenus(parsed.data.menus);
+  res.json({ menus });
+});
+
+// --- Users & Per-User Model/Menu ACL ---
 adminRouter.get('/users', (_req, res) => {
   const allTokens = listAllTokensWithUsers();
   const tokensByUser = new Map<string, number>();
   for (const t of allTokens) {
     tokensByUser.set(t.userId, (tokensByUser.get(t.userId) || 0) + 1);
   }
+  const defaultNonAdminMenus = getDefaultNonAdminMenus();
 
   const users = listUsers().map((u) => ({
     id: u.id,
@@ -217,6 +260,12 @@ adminRouter.get('/users', (_req, res) => {
     email: u.email,
     role: u.role,
     allowedModelIds: u.allowedModelIds,
+    allowedMenus: resolveEffectiveMenus({
+      role: u.role,
+      customAllowedMenus: u.allowedMenus,
+      defaultNonAdminMenus,
+    }),
+    customAllowedMenus: u.role === 'admin' ? null : (u.allowedMenus ?? null),
     apiKeyCount: tokensByUser.get(u.id) || 0,
     createdAt: u.createdAt,
   }));
@@ -255,6 +304,10 @@ adminRouter.post('/users', (req, res) => {
     role: parsed.data.role,
     passwordHash: hashPassword(parsed.data.password),
     allowedModelIds: parsed.data.allowedModelIds,
+    allowedMenus:
+      parsed.data.allowedMenus === undefined || parsed.data.allowedMenus === null
+        ? null
+        : sanitizeNonAdminMenus(parsed.data.allowedMenus),
   });
 
   let generatedKey: { token: Record<string, unknown>; plaintext: string } | null = null;
@@ -307,6 +360,22 @@ adminRouter.patch('/users/:id/models', (req, res) => {
     return;
   }
   const updated = updateUserAllowedModels(String(req.params.id), parsed.data.allowedModelIds);
+  if (!updated) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+  res.json({ user: toPublicUser(updated) });
+});
+
+adminRouter.patch('/users/:id/menus', (req, res) => {
+  const parsed = updateUserMenusSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid allowed menus list.' });
+    return;
+  }
+  const normalized: NonAdminMenuId[] | null =
+    parsed.data.allowedMenus === null ? null : sanitizeNonAdminMenus(parsed.data.allowedMenus);
+  const updated = updateUserAllowedMenus(String(req.params.id), normalized);
   if (!updated) {
     res.status(404).json({ error: 'User not found.' });
     return;

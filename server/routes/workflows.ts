@@ -2,38 +2,29 @@ import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import {
   WORKFLOW_TEMPLATES,
+  countWorkflowExecutionsForUser,
   createWorkflowRecord,
   deleteWorkflowRecord,
   getWorkflowById,
   getWorkflowByWebhookSlug,
-  listWorkflowExecutions,
+  getWorkflowExecutionByIdForUser,
+  listWorkflowExecutionsForUser,
+  listWorkflowExecutionsSummaryForUser,
+  listWorkflowSummariesForUser,
   listWorkflows,
   updateWorkflowRecord,
 } from '../db/workflowsDb.ts';
+import { canOwnerAccessWorkflow } from '../lib/accessControl.ts';
 import { topologicalSortNodes } from '../lib/workflowEngine.ts';
-import { requireAuth } from '../middleware/auth.ts';
+import { requireAuth, requireMenuAccess } from '../middleware/auth.ts';
 import { runHostWorkflow } from '../services/workflowRunner.ts';
 import type { WorkflowEdge, WorkflowNode } from '../types.ts';
 
 export const workflowsRouter = Router();
 export const webhooksRouter = Router();
 
-function canAccessWorkflow(
-  user: { id: string; role: string; tenantId: string | null },
-  wf: { ownerId: string; tenantId: string | null }
-): boolean {
-  if (user.role === 'admin') return true;
-  if (wf.ownerId === user.id || wf.ownerId === 'system') return true;
-  if (wf.tenantId && user.tenantId && wf.tenantId === user.tenantId) return true;
-  return false;
-}
-
-function canMutateWorkflow(
-  user: { id: string; role: string },
-  wf: { ownerId: string }
-): boolean {
-  return user.role === 'admin' || wf.ownerId === user.id;
-}
+// Enforce authentication + 'workflows' menu access on all authenticated automation endpoints
+workflowsRouter.use(requireAuth(), requireMenuAccess('workflows'));
 
 function safeTimingEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
@@ -42,29 +33,74 @@ function safeTimingEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-// List workflows + template catalog
-workflowsRouter.get('/', requireAuth(), (req: Request, res: Response) => {
+const TEMPLATE_CATALOG = WORKFLOW_TEMPLATES.map((t) => ({
+  id: t.id,
+  name: t.name,
+  category: t.category,
+  description: t.description,
+  nodeCount: t.nodes.length,
+}));
+
+// List caller's own workflows + template catalog.
+// When ?summary=1 is provided, returns lightweight summaries + first workflow's full graph + total execution count in 1 fast query.
+workflowsRouter.get('/', (req: Request, res: Response) => {
   const user = req.auth!.user;
+  if (req.query.summary === '1') {
+    const workflows = listWorkflowSummariesForUser(user.id);
+    const requestedSelectedId =
+      typeof req.query.selectedId === 'string' && req.query.selectedId.trim()
+        ? req.query.selectedId.trim()
+        : null;
+    const initialTarget =
+      (requestedSelectedId ? workflows.find((w) => w.id === requestedSelectedId) : null) ||
+      workflows[0] ||
+      null;
+    const initialWorkflow = initialTarget ? getWorkflowById(initialTarget.id) : null;
+    const totalExecutionCount = countWorkflowExecutionsForUser(user.id);
+    res.json({
+      workflows,
+      initialWorkflow:
+        initialWorkflow && canOwnerAccessWorkflow(user.id, initialWorkflow)
+          ? initialWorkflow
+          : null,
+      templates: TEMPLATE_CATALOG,
+      totalExecutionCount,
+    });
+    return;
+  }
+
   const workflows = listWorkflows(user);
-  const templates = WORKFLOW_TEMPLATES.map((t) => ({
-    id: t.id,
-    name: t.name,
-    category: t.category,
-    description: t.description,
-    nodeCount: t.nodes.length,
-  }));
-  res.json({ workflows, templates });
+  res.json({ workflows, templates: TEMPLATE_CATALOG });
 });
 
-// List recent executions across authorized workflows
-workflowsRouter.get('/executions', requireAuth(), (req: Request, res: Response) => {
+// List recent executions strictly for the authenticated user's own workflows
+workflowsRouter.get('/executions', (req: Request, res: Response) => {
   const user = req.auth!.user;
-  const allowedIds = new Set(listWorkflows(user).map((w) => w.id));
   const limit = Number(req.query.limit || 40);
-  const executions = listWorkflowExecutions(undefined, limit).filter((ex) =>
-    allowedIds.has(ex.workflowId)
-  );
+  const workflowId =
+    typeof req.query.workflowId === 'string' && req.query.workflowId.trim()
+      ? req.query.workflowId.trim()
+      : undefined;
+
+  if (req.query.summary === '1') {
+    const executions = listWorkflowExecutionsSummaryForUser(user.id, workflowId, limit);
+    res.json({ executions });
+    return;
+  }
+
+  const executions = listWorkflowExecutionsForUser(user.id, workflowId, limit);
   res.json({ executions });
+});
+
+// Fetch a single execution's full detail (input, output, nodeRuns) on-demand, strictly owner-scoped
+workflowsRouter.get('/executions/:execId', (req: Request, res: Response) => {
+  const user = req.auth!.user;
+  const execution = getWorkflowExecutionByIdForUser(String(req.params.execId), user.id);
+  if (!execution) {
+    res.status(404).json({ error: 'Execution log not found.' });
+    return;
+  }
+  res.json({ execution });
 });
 
 // Create workflow (blank or from template)
@@ -158,28 +194,27 @@ workflowsRouter.post('/', requireAuth('chat:write'), (req: Request, res: Respons
   res.status(201).json({ workflow });
 });
 
-// Get single workflow + recent executions
-workflowsRouter.get('/:id', requireAuth(), (req: Request, res: Response) => {
+// Get single workflow (optionally skipping executions when ?includeExecutions=0)
+workflowsRouter.get('/:id', (req: Request, res: Response) => {
   const user = req.auth!.user;
   const workflow = getWorkflowById(String(req.params.id));
-  if (!workflow || !canAccessWorkflow(user, workflow)) {
+  if (!workflow || !canOwnerAccessWorkflow(user.id, workflow)) {
     res.status(404).json({ error: 'Workflow not found.' });
     return;
   }
-  const executions = listWorkflowExecutions(workflow.id, 25);
+  const includeExecutions = req.query.includeExecutions !== '0';
+  const executions = includeExecutions
+    ? listWorkflowExecutionsSummaryForUser(user.id, workflow.id, 25)
+    : [];
   res.json({ workflow, executions });
 });
 
-// Update workflow graph or settings
+// Update workflow graph or settings (strictly owner only)
 workflowsRouter.patch('/:id', requireAuth('chat:write'), (req: Request, res: Response) => {
   const user = req.auth!.user;
   const existing = getWorkflowById(String(req.params.id));
-  if (!existing || !canAccessWorkflow(user, existing)) {
+  if (!existing || !canOwnerAccessWorkflow(user.id, existing)) {
     res.status(404).json({ error: 'Workflow not found.' });
-    return;
-  }
-  if (!canMutateWorkflow(user, existing)) {
-    res.status(403).json({ error: 'Only the workflow owner or Host Admin can edit this workflow.' });
     return;
   }
 
@@ -218,27 +253,23 @@ workflowsRouter.patch('/:id', requireAuth('chat:write'), (req: Request, res: Res
   res.json({ workflow: updated });
 });
 
-// Delete workflow
+// Delete workflow (strictly owner only)
 workflowsRouter.delete('/:id', requireAuth('chat:write'), (req: Request, res: Response) => {
   const user = req.auth!.user;
   const existing = getWorkflowById(String(req.params.id));
-  if (!existing || !canAccessWorkflow(user, existing)) {
+  if (!existing || !canOwnerAccessWorkflow(user.id, existing)) {
     res.status(404).json({ error: 'Workflow not found.' });
-    return;
-  }
-  if (!canMutateWorkflow(user, existing)) {
-    res.status(403).json({ error: 'Only the workflow owner or Host Admin can delete this workflow.' });
     return;
   }
   deleteWorkflowRecord(existing.id);
   res.json({ ok: true });
 });
 
-// Execute workflow manually or via API
+// Execute workflow manually or via API (strictly owner only)
 workflowsRouter.post('/:id/execute', requireAuth('chat:write'), async (req: Request, res: Response) => {
   const user = req.auth!.user;
   const existing = getWorkflowById(String(req.params.id));
-  if (!existing || !canAccessWorkflow(user, existing)) {
+  if (!existing || !canOwnerAccessWorkflow(user.id, existing)) {
     res.status(404).json({ error: 'Workflow not found.' });
     return;
   }
@@ -278,15 +309,21 @@ workflowsRouter.post('/:id/execute', requireAuth('chat:write'), async (req: Requ
   }
 });
 
-// Execution history for a single workflow
-workflowsRouter.get('/:id/executions', requireAuth(), (req: Request, res: Response) => {
+// Execution history for a single workflow (strictly owner only)
+workflowsRouter.get('/:id/executions', (req: Request, res: Response) => {
   const user = req.auth!.user;
   const existing = getWorkflowById(String(req.params.id));
-  if (!existing || !canAccessWorkflow(user, existing)) {
+  if (!existing || !canOwnerAccessWorkflow(user.id, existing)) {
     res.status(404).json({ error: 'Workflow not found.' });
     return;
   }
-  const executions = listWorkflowExecutions(existing.id, Number(req.query.limit || 30));
+  const limit = Number(req.query.limit || 30);
+  if (req.query.summary === '1') {
+    const executions = listWorkflowExecutionsSummaryForUser(user.id, existing.id, limit);
+    res.json({ executions });
+    return;
+  }
+  const executions = listWorkflowExecutionsForUser(user.id, existing.id, limit);
   res.json({ executions });
 });
 

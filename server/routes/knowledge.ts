@@ -13,7 +13,7 @@ import {
   listDocumentsByCollectionAny,
 } from '../db/database.ts';
 import { chunkText } from '../lib/ragEngine.ts';
-import { requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { requireAdmin, requireAuth, requireMenuAccess } from '../middleware/auth.ts';
 import { generateGeminiEmbeddings } from '../services/gemini.ts';
 import {
   deleteCollectionFromPgVector,
@@ -35,6 +35,7 @@ import {
 } from '../services/storage.ts';
 
 export const knowledgeRouter = Router();
+knowledgeRouter.use(requireAuth(), requireMenuAccess('knowledge'));
 
 const upload = multer({
   storage: multer.memoryStorage(),

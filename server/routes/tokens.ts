@@ -8,10 +8,11 @@ import {
   revokePersonalAccessToken,
 } from '../db/database.ts';
 import { generatePersonalAccessToken } from '../lib/authCrypto.ts';
-import { requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { requireAdmin, requireAuth, requireMenuAccess } from '../middleware/auth.ts';
 import type { TokenScope } from '../types.ts';
 
 export const tokensRouter = Router();
+tokensRouter.use(requireAuth(), requireMenuAccess('tokens'));
 
 const VALID_SCOPES = [
   'chat:write',

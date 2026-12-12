@@ -15,7 +15,7 @@ import {
   parseOpenWebUIPythonTool,
 } from '../lib/pythonToolEngine.ts';
 import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
-import { requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { requireAdmin, requireAuth, requireMenuAccess } from '../middleware/auth.ts';
 import { executeToolDefinition } from '../services/tools.ts';
 import type { ToolDefinitionRecord } from '../types.ts';
 
@@ -36,6 +36,7 @@ function withPythonMethods(tool: ToolDefinitionRecord | null): ToolDefinitionRec
 }
 
 export const toolsRouter = Router();
+toolsRouter.use(requireAuth(), requireMenuAccess('tools'));
 
 const paramSchema = z.object({
   type: z.literal('object'),

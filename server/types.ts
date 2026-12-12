@@ -1,5 +1,30 @@
 export type UserRole = 'admin' | 'user';
 
+export type WorkspaceSection =
+  | 'chat'
+  | 'workflows'
+  | 'datasources'
+  | 'models'
+  | 'knowledge'
+  | 'tools'
+  | 'extensions'
+  | 'governance'
+  | 'observability'
+  | 'connections'
+  | 'tokens'
+  | 'deployment';
+
+export type NonAdminMenuId =
+  | 'chat'
+  | 'workflows'
+  | 'models'
+  | 'extensions'
+  | 'governance'
+  | 'tokens'
+  | 'datasources'
+  | 'knowledge'
+  | 'tools';
+
 export interface TenantRecord {
   id: string;
   name: string;
@@ -17,6 +42,7 @@ export interface UserRecord {
   role: UserRole;
   passwordHash: string;
   allowedModelIds: string[];
+  allowedMenus: NonAdminMenuId[] | null;
   createdAt: string;
 }
 
@@ -28,6 +54,8 @@ export interface PublicUser {
   email: string;
   role: UserRole;
   allowedModelIds: string[];
+  allowedMenus: WorkspaceSection[];
+  customAllowedMenus: NonAdminMenuId[] | null;
   createdAt: string;
 }
 
@@ -439,6 +467,22 @@ export interface WorkflowNodeRun {
   error?: string;
 }
 
+export interface WorkflowSummary {
+  id: string;
+  ownerId: string;
+  tenantId: string | null;
+  name: string;
+  description: string;
+  status: 'active' | 'draft';
+  webhookSlug: string;
+  scheduleMinutes: number;
+  nodeCount: number;
+  executionCount: number;
+  lastRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface WorkflowExecutionRecord {
   id: string;
   workflowId: string;
@@ -449,6 +493,19 @@ export interface WorkflowExecutionRecord {
   input: Record<string, unknown>;
   output: Record<string, unknown>;
   nodeRuns: WorkflowNodeRun[];
+  errorMessage: string | null;
+  durationMs: number;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface WorkflowExecutionSummary {
+  id: string;
+  workflowId: string;
+  workflowName: string;
+  triggeredBy: string;
+  triggerMode: 'manual' | 'webhook' | 'schedule' | 'api';
+  status: 'running' | 'success' | 'error';
   errorMessage: string | null;
   durationMs: number;
   startedAt: string;

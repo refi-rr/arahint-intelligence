@@ -33,10 +33,12 @@ import type {
   WorkflowEdge,
   WorkflowEdgeHandle,
   WorkflowExecutionRecord,
+  WorkflowExecutionSummary,
   WorkflowNode,
   WorkflowNodeRun,
   WorkflowNodeType,
   WorkflowRecord,
+  WorkflowSummary,
   WorkflowTemplateSummary,
 } from '../types';
 import { WorkflowNodeInspector } from './WorkflowNodeInspector';
@@ -92,19 +94,60 @@ function renderNodeIcon(type: WorkflowNodeType) {
   }
 }
 
+function toWorkflowSummary(wf: WorkflowRecord, executionCount = 0): WorkflowSummary {
+  return {
+    id: wf.id,
+    ownerId: wf.ownerId,
+    tenantId: wf.tenantId,
+    name: wf.name,
+    description: wf.description,
+    status: wf.status,
+    webhookSlug: wf.webhookSlug,
+    scheduleMinutes: wf.scheduleMinutes,
+    nodeCount: wf.nodes.length,
+    executionCount: wf.executionCount ?? executionCount,
+    lastRunAt: wf.lastRunAt,
+    createdAt: wf.createdAt,
+    updatedAt: wf.updatedAt,
+  };
+}
+
+function toExecutionSummary(ex: WorkflowExecutionRecord): WorkflowExecutionSummary {
+  return {
+    id: ex.id,
+    workflowId: ex.workflowId,
+    workflowName: ex.workflowName,
+    triggeredBy: ex.triggeredBy,
+    triggerMode: ex.triggerMode,
+    status: ex.status,
+    errorMessage: ex.errorMessage,
+    durationMs: ex.durationMs,
+    startedAt: ex.startedAt,
+    finishedAt: ex.finishedAt,
+  };
+}
+
 export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
   accessibleModels,
   collections,
   skills,
 }) => {
-  const [workflows, setWorkflows] = useState<WorkflowRecord[]>([]);
+  const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
   const [templates, setTemplates] = useState<WorkflowTemplateSummary[]>([]);
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string>('');
   const [draft, setDraft] = useState<WorkflowRecord | null>(null);
   const [dirty, setDirty] = useState(false);
 
+  const workflowCacheRef = useRef<Map<string, WorkflowRecord>>(new Map());
+  const executionDetailCacheRef = useRef<Map<string, WorkflowExecutionRecord>>(new Map());
+
   const [viewMode, setViewMode] = useState<'canvas' | 'executions'>('canvas');
-  const [executions, setExecutions] = useState<WorkflowExecutionRecord[]>([]);
+  const [executions, setExecutions] = useState<WorkflowExecutionSummary[]>([]);
+  const [executionsLoaded, setExecutionsLoaded] = useState(false);
+  const [loadingExecutions, setLoadingExecutions] = useState(false);
+  const [loadingWorkflow, setLoadingWorkflow] = useState(false);
+  const [loadingExecutionId, setLoadingExecutionId] = useState<string | null>(null);
+  const [totalExecutionCount, setTotalExecutionCount] = useState<number>(0);
   const [activeExecution, setActiveExecution] = useState<WorkflowExecutionRecord | null>(null);
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -169,44 +212,59 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
     setPan({ x: nextPanX, y: nextPanY });
   }, []);
 
-  const loadAll = useCallback(async (preferredId?: string) => {
+  const loadInitialStudio = useCallback(async (preferredId?: string) => {
     setLoading(true);
     setBannerError(null);
     try {
-      const [wfRes, execRes] = await Promise.all([
-        api.listWorkflows(),
-        api.listWorkflowExecutions(),
-      ]);
-      setWorkflows(wfRes.workflows);
-      setTemplates(wfRes.templates);
-      setExecutions(execRes.executions);
+      const res = await api.listWorkflowsSummary(preferredId);
+      setWorkflows(res.workflows);
+      setTemplates(res.templates);
+      setTotalExecutionCount(res.totalExecutionCount);
 
-      const nextId =
-        preferredId ||
-        selectedWorkflowId ||
-        wfRes.workflows[0]?.id ||
-        '';
-      const chosen = wfRes.workflows.find((w) => w.id === nextId) || wfRes.workflows[0] || null;
-      if (chosen) {
-        setSelectedWorkflowId(chosen.id);
-        setDraft(JSON.parse(JSON.stringify(chosen)) as WorkflowRecord);
+      if (res.initialWorkflow) {
+        workflowCacheRef.current.set(res.initialWorkflow.id, res.initialWorkflow);
+        setSelectedWorkflowId(res.initialWorkflow.id);
+        setDraft(structuredClone(res.initialWorkflow));
         setDirty(false);
-        requestAnimationFrame(() => fitNodesToCanvas(chosen.nodes));
+        requestAnimationFrame(() => fitNodesToCanvas(res.initialWorkflow!.nodes));
       } else {
         setSelectedWorkflowId('');
         setDraft(null);
+        setDirty(false);
       }
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Unable to load workflows.');
     } finally {
       setLoading(false);
     }
-  }, [selectedWorkflowId, fitNodesToCanvas]);
+  }, [fitNodesToCanvas]);
+
+  const loadExecutionLogs = useCallback(async () => {
+    setLoadingExecutions(true);
+    setBannerError(null);
+    try {
+      const res = await api.listWorkflowExecutionsSummary(undefined, 40);
+      setExecutions(res.executions);
+      setExecutionsLoaded(true);
+      setTotalExecutionCount((prev) => Math.max(prev, res.executions.length));
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Unable to load execution logs.');
+    } finally {
+      setLoadingExecutions(false);
+    }
+  }, []);
 
   useEffect(() => {
-    void loadAll();
+    void loadInitialStudio();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Lazy-load execution logs ONLY when the user opens the Executions tab
+  useEffect(() => {
+    if (viewMode === 'executions' && !executionsLoaded && !loadingExecutions) {
+      void loadExecutionLogs();
+    }
+  }, [viewMode, executionsLoaded, loadingExecutions, loadExecutionLogs]);
 
   const inspectorOpen = Boolean(selectedNodeId);
   useEffect(() => {
@@ -217,18 +275,59 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inspectorOpen, viewMode]);
 
-  const selectWorkflow = (id: string) => {
-    const found = workflows.find((w) => w.id === id);
-    if (!found) return;
-    setSelectedWorkflowId(found.id);
-    setDraft(JSON.parse(JSON.stringify(found)) as WorkflowRecord);
-    setSelectedNodeId(null);
-    setActiveExecution(null);
-    setConnectingFrom(null);
-    setDirty(false);
+  const selectWorkflow = useCallback(
+    async (id: string, preserveActiveExecution = false) => {
+      if (!id) return;
+      setSelectedWorkflowId(id);
+      setSelectedNodeId(null);
+      if (!preserveActiveExecution) {
+        setActiveExecution(null);
+      }
+      setConnectingFrom(null);
+      setDirty(false);
+      setBannerError(null);
+      setBannerSuccess(null);
+
+      const cached = workflowCacheRef.current.get(id);
+      if (cached) {
+        setDraft(structuredClone(cached));
+        requestAnimationFrame(() => fitNodesToCanvas(cached.nodes));
+        return;
+      }
+
+      setLoadingWorkflow(true);
+      try {
+        const res = await api.getWorkflow(id, { includeExecutions: false });
+        workflowCacheRef.current.set(res.workflow.id, res.workflow);
+        setDraft(structuredClone(res.workflow));
+        requestAnimationFrame(() => fitNodesToCanvas(res.workflow.nodes));
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : 'Unable to load workflow.');
+      } finally {
+        setLoadingWorkflow(false);
+      }
+    },
+    [fitNodesToCanvas]
+  );
+
+  const handleInspectExecution = async (summary: WorkflowExecutionSummary) => {
     setBannerError(null);
-    setBannerSuccess(null);
-    requestAnimationFrame(() => fitNodesToCanvas(found.nodes));
+    setLoadingExecutionId(summary.id);
+    try {
+      let detail = executionDetailCacheRef.current.get(summary.id);
+      if (!detail) {
+        const res = await api.getWorkflowExecutionDetail(summary.id);
+        detail = res.execution;
+        executionDetailCacheRef.current.set(detail.id, detail);
+      }
+      await selectWorkflow(summary.workflowId, true);
+      setActiveExecution(detail);
+      setViewMode('canvas');
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Unable to load execution details.');
+    } finally {
+      setLoadingExecutionId(null);
+    }
   };
 
   // Global pointer listeners for node dragging & canvas panning
@@ -372,8 +471,13 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
         nodes: draft.nodes,
         edges: draft.edges,
       });
-      setDraft(res.workflow);
-      setWorkflows((prev) => prev.map((w) => (w.id === res.workflow.id ? res.workflow : w)));
+      workflowCacheRef.current.set(res.workflow.id, res.workflow);
+      setDraft(structuredClone(res.workflow));
+      setWorkflows((prev) =>
+        prev.map((w) =>
+          w.id === res.workflow.id ? toWorkflowSummary(res.workflow, w.executionCount) : w
+        )
+      );
       setDirty(false);
       setBannerSuccess(
         statusOverride
@@ -411,8 +515,23 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
         nodes: draft.nodes,
         edges: draft.edges,
       });
+      executionDetailCacheRef.current.set(res.execution.id, res.execution);
       setActiveExecution(res.execution);
-      setExecutions((prev) => [res.execution, ...prev]);
+      setTotalExecutionCount((c) => c + 1);
+      if (executionsLoaded) {
+        setExecutions((prev) => [toExecutionSummary(res.execution), ...prev]);
+      }
+      setWorkflows((prev) =>
+        prev.map((w) =>
+          w.id === draft.id
+            ? {
+                ...w,
+                executionCount: w.executionCount + 1,
+                lastRunAt: res.execution.finishedAt || res.execution.startedAt,
+              }
+            : w
+        )
+      );
       if (res.execution.status === 'success') {
         setBannerSuccess(
           `Execution succeeded in ${res.execution.durationMs}ms (${
@@ -436,9 +555,17 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
         name: newWfName.trim() || undefined,
         templateId,
       });
+      workflowCacheRef.current.set(res.workflow.id, res.workflow);
+      setWorkflows((prev) => [toWorkflowSummary(res.workflow, 0), ...prev]);
+      setSelectedWorkflowId(res.workflow.id);
+      setDraft(structuredClone(res.workflow));
+      setSelectedNodeId(null);
+      setActiveExecution(null);
+      setDirty(false);
       setShowNewModal(false);
       setNewWfName('');
-      await loadAll(res.workflow.id);
+      setViewMode('canvas');
+      requestAnimationFrame(() => fitNodesToCanvas(res.workflow.nodes));
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Unable to create workflow.');
     }
@@ -446,12 +573,25 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
 
   const handleDeleteWorkflow = async () => {
     if (!draft) return;
+    const deletedId = draft.id;
     try {
-      await api.deleteWorkflow(draft.id);
-      const remaining = workflows.filter((w) => w.id !== draft.id);
+      await api.deleteWorkflow(deletedId);
+      workflowCacheRef.current.delete(deletedId);
+      const remaining = workflows.filter((w) => w.id !== deletedId);
+      setWorkflows(remaining);
       setSelectedNodeId(null);
       setActiveExecution(null);
-      await loadAll(remaining[0]?.id);
+      if (executionsLoaded) {
+        setExecutions((prev) => prev.filter((ex) => ex.workflowId !== deletedId));
+      }
+      if (remaining.length > 0) {
+        await selectWorkflow(remaining[0].id);
+      } else {
+        setSelectedWorkflowId('');
+        setDraft(null);
+        setDirty(false);
+        setTotalExecutionCount(0);
+      }
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Unable to delete workflow.');
     }
@@ -498,18 +638,21 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
       {/* Studio Top Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
-          <select
-            aria-label="Select workflow"
-            value={selectedWorkflowId}
-            onChange={(e) => selectWorkflow(e.target.value)}
-            className="max-w-[260px] rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-slate-900 dark:text-zinc-100 truncate cursor-pointer"
-          >
-            {workflows.map((w) => (
-              <option key={w.id} value={w.id}>
-                {w.name} ({w.status === 'active' ? 'Active' : 'Draft'})
-              </option>
-            ))}
-          </select>
+          {workflows.length > 0 && (
+            <select
+              aria-label="Select workflow"
+              value={selectedWorkflowId}
+              disabled={loadingWorkflow}
+              onChange={(e) => void selectWorkflow(e.target.value)}
+              className="max-w-[260px] rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-slate-900 dark:text-zinc-100 truncate cursor-pointer disabled:opacity-60"
+            >
+              {workflows.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name} ({w.status === 'active' ? 'Active' : 'Draft'})
+                </option>
+              ))}
+            </select>
+          )}
 
           <button
             type="button"
@@ -560,7 +703,7 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
             }`}
           >
             <History className="w-3.5 h-3.5" />
-            <span>Executions ({executions.length})</span>
+            <span>Executions ({executionsLoaded ? executions.length : totalExecutionCount})</span>
           </button>
         </div>
 
@@ -592,16 +735,14 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
                 <span>{running ? 'Running...' : 'Run Workflow'}</span>
               </button>
 
-              {workflows.length > 1 && (
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteWorkflow()}
-                  aria-label="Delete workflow"
-                  className="p-1.5 rounded-lg border border-slate-200 dark:border-zinc-800 text-slate-400 hover:text-red-600 hover:border-red-200 dark:hover:border-red-900 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => void handleDeleteWorkflow()}
+                aria-label="Delete workflow"
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-zinc-800 text-slate-400 hover:text-red-600 hover:border-red-200 dark:hover:border-red-900 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
             </>
           )}
         </div>
@@ -1051,8 +1192,67 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
             />
           )}
         </div>
+      ) : viewMode === 'canvas' ? (
+        /* EMPTY PRIVATE AUTOMATION STUDIO */
+        <div className="flex-1 flex flex-col items-center justify-center p-8 overflow-y-auto bg-slate-50/40 dark:bg-zinc-950">
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-8 text-center space-y-6">
+            <div className="mx-auto w-12 h-12 rounded-xl bg-blue-50 dark:bg-blue-950/50 border border-blue-200/70 dark:border-blue-900 flex items-center justify-center">
+              <Workflow className="w-6 h-6 text-blue-600 dark:text-blue-400" />
+            </div>
+            <div className="space-y-1.5">
+              <h1 className="font-display text-lg font-bold text-slate-900 dark:text-zinc-100">
+                No personal automations yet
+              </h1>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 max-w-md mx-auto leading-relaxed">
+                Automations you create here are strictly private to your account — no other user can
+                view, run, or edit them. Start from scratch or pick a ready-made blueprint below.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCreateWorkflow()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-xs font-semibold cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Create Blank Workflow</span>
+              </button>
+            </div>
+
+            {templates.length > 0 && (
+              <div className="pt-4 border-t border-slate-200/80 dark:border-zinc-800 text-left space-y-2.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                  Quick-Start Blueprints
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {templates.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => void handleCreateWorkflow(tpl.id)}
+                      className="rounded-xl border border-slate-200 dark:border-zinc-800 hover:border-blue-500 dark:hover:border-blue-600 bg-slate-50/60 dark:bg-zinc-950/60 p-3.5 text-left transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
+                          {tpl.name}
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                          {tpl.nodeCount} nodes
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-zinc-400 line-clamp-2">
+                        {tpl.description}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
       ) : (
-        /* EXECUTIONS AUDIT VIEW */
+        /* EXECUTIONS AUDIT VIEW (LAZY-LOADED) */
         <div className="flex-1 overflow-y-auto p-6">
           <div className="max-w-5xl mx-auto space-y-4">
             <div className="flex items-center justify-between">
@@ -1067,11 +1267,12 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => void loadAll(selectedWorkflowId)}
-                className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:hover:bg-zinc-900 cursor-pointer"
+                disabled={loadingExecutions}
+                onClick={() => void loadExecutionLogs()}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:hover:bg-zinc-900 cursor-pointer disabled:opacity-50"
               >
                 <Activity className="w-3.5 h-3.5" />
-                <span>Refresh Logs</span>
+                <span>{loadingExecutions ? 'Refreshing...' : 'Refresh Logs'}</span>
               </button>
             </div>
 
@@ -1088,7 +1289,13 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
-                  {executions.length === 0 ? (
+                  {loadingExecutions && !executionsLoaded ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-500">
+                        Loading execution logs...
+                      </td>
+                    </tr>
+                  ) : executions.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="py-8 text-center text-slate-500">
                         No workflow runs yet. Click Run Workflow or invoke a Webhook to log
@@ -1099,12 +1306,10 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
                     executions.map((ex) => (
                       <tr
                         key={ex.id}
-                        onClick={() => {
-                          selectWorkflow(ex.workflowId);
-                          setActiveExecution(ex);
-                          setViewMode('canvas');
-                        }}
-                        className="hover:bg-slate-50 dark:hover:bg-zinc-800/50 cursor-pointer"
+                        onClick={() => void handleInspectExecution(ex)}
+                        className={`hover:bg-slate-50 dark:hover:bg-zinc-800/50 cursor-pointer ${
+                          loadingExecutionId === ex.id ? 'opacity-60' : ''
+                        }`}
                       >
                         <td className="py-2.5 px-3 font-mono text-[11px]">
                           <span
@@ -1130,7 +1335,9 @@ export const WorkflowsManager: React.FC<WorkflowsManagerProps> = ({
                           {ex.durationMs}ms
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[11px] text-slate-500">
-                          {new Date(ex.startedAt).toLocaleTimeString()}
+                          {loadingExecutionId === ex.id
+                            ? 'Loading...'
+                            : new Date(ex.startedAt).toLocaleTimeString()}
                         </td>
                       </tr>
                     ))

@@ -60,7 +60,7 @@ import {
   buildRagPromptContext,
   shouldSkipRagForTrivialQuery,
 } from '../lib/ragEngine.ts';
-import { requireAuth } from '../middleware/auth.ts';
+import { requireAuth, requireMenuAccess } from '../middleware/auth.ts';
 import {
   buildChatDataSourcesPromptBlock,
   getNativeDataConnectorTools,
@@ -79,6 +79,7 @@ import type {
 import { modelParametersSchema } from './models.ts';
 
 export const chatsRouter = Router();
+chatsRouter.use(requireAuth(), requireMenuAccess('chat'));
 export const openaiGatewayRouter = Router();
 
 const chatUpload = multer({

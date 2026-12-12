@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ChatConversation, PublicUser, WorkspaceSection } from '../types';
+import { getEffectiveUserMenus } from '../utils/menuConfig';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SidebarProps {
@@ -62,8 +63,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const isAdmin = user.role === 'admin';
+  const allowedMenuSet = useMemo(() => new Set(getEffectiveUserMenus(user)), [user]);
+  const canUseChat = isAdmin || allowedMenuSet.has('chat');
 
-  const workspaceItems: Array<{
+  const allWorkspaceItems: Array<{
     id: WorkspaceSection;
     label: string;
     icon: React.FC<{ className?: string }>;
@@ -81,6 +84,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'tokens', label: isAdmin ? 'Team & Access Keys' : 'My Access', icon: KeyRound },
     ...(isAdmin ? [{ id: 'deployment' as const, label: 'Server Setup', icon: Server }] : []),
   ];
+
+  const workspaceItems = isAdmin
+    ? allWorkspaceItems
+    : allWorkspaceItems.filter((item) => allowedMenuSet.has(item.id));
 
   const filteredChats = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -236,35 +243,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
         </div>
 
-        <div className="p-3 space-y-2.5">
-          <button
-            type="button"
-            onClick={() => {
-              onNewChat();
-              onSelectSection('chat');
-              onCloseMobile();
-            }}
-            className="w-full flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer"
-          >
-            <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>New Chat</span>
-          </button>
+        {canUseChat && (
+          <div className="p-3 space-y-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                onNewChat();
+                onSelectSection('chat');
+                onCloseMobile();
+              }}
+              className="w-full flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>New Chat</span>
+            </button>
 
-          <div className="relative">
-            <Search
-              className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search chats..."
-              aria-label="Search chats"
-              className="w-full rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 pl-8 pr-3 py-1.5 text-xs text-slate-800 dark:text-zinc-200 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
-            />
+            <div className="relative">
+              <Search
+                className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search chats..."
+                aria-label="Search chats"
+                className="w-full rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 pl-8 pr-3 py-1.5 text-xs text-slate-800 dark:text-zinc-200 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+              />
+            </div>
           </div>
-        </div>
+        )}
 
         <nav className="px-3 pb-3 border-b border-slate-200/80 dark:border-zinc-800 space-y-0.5">
           {workspaceItems.map((item) => {
@@ -292,27 +301,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
 
         <div className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
-          {pinnedChats.length > 0 && (
-            <div>
-              <p className="px-2.5 mb-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-500">
-                Pinned
-              </p>
-              <div className="space-y-0.5">{pinnedChats.map(renderChatItem)}</div>
-            </div>
-          )}
+          {canUseChat && (
+            <>
+              {pinnedChats.length > 0 && (
+                <div>
+                  <p className="px-2.5 mb-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-500">
+                    Pinned
+                  </p>
+                  <div className="space-y-0.5">{pinnedChats.map(renderChatItem)}</div>
+                </div>
+              )}
 
-          <div>
-            <p className="px-2.5 mb-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-500">
-              Recent Conversations
-            </p>
-            {regularChats.length === 0 && pinnedChats.length === 0 ? (
-              <p className="px-2.5 py-4 text-xs text-slate-400 dark:text-zinc-500">
-                {searchQuery ? 'No matching chats.' : 'No conversations yet.'}
-              </p>
-            ) : (
-              <div className="space-y-0.5">{regularChats.map(renderChatItem)}</div>
-            )}
-          </div>
+              <div>
+                <p className="px-2.5 mb-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-500">
+                  Recent Conversations
+                </p>
+                {regularChats.length === 0 && pinnedChats.length === 0 ? (
+                  <p className="px-2.5 py-4 text-xs text-slate-400 dark:text-zinc-500">
+                    {searchQuery ? 'No matching chats.' : 'No conversations yet.'}
+                  </p>
+                ) : (
+                  <div className="space-y-0.5">{regularChats.map(renderChatItem)}</div>
+                )}
+              </div>
+            </>
+          )}
         </div>
 
         <div className="p-3 border-t border-slate-200/80 dark:border-zinc-800 space-y-2.5">

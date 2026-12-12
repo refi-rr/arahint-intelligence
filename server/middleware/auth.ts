@@ -4,10 +4,12 @@ import {
   findTenantById,
   findTokenByHash,
   findUserById,
+  getDefaultNonAdminMenus,
   touchTokenLastUsed,
 } from '../db/database.ts';
+import { hasMenuAccess, resolveEffectiveMenus } from '../lib/accessControl.ts';
 import { hashPersonalAccessToken, verifySessionToken } from '../lib/authCrypto.ts';
-import type { PublicUser, TokenScope, UserRecord } from '../types.ts';
+import type { NonAdminMenuId, PublicUser, TokenScope, UserRecord } from '../types.ts';
 
 export interface AuthContext {
   user: PublicUser;
@@ -26,6 +28,12 @@ declare global {
 
 export function toPublicUser(user: UserRecord): PublicUser {
   const tenant = user.tenantId ? findTenantById(user.tenantId) : null;
+  const defaultNonAdminMenus = user.role === 'admin' ? null : getDefaultNonAdminMenus();
+  const allowedMenus = resolveEffectiveMenus({
+    role: user.role,
+    customAllowedMenus: user.allowedMenus,
+    defaultNonAdminMenus,
+  });
   return {
     id: user.id,
     tenantId: user.tenantId,
@@ -34,6 +42,8 @@ export function toPublicUser(user: UserRecord): PublicUser {
     email: user.email,
     role: user.role,
     allowedModelIds: user.allowedModelIds,
+    allowedMenus,
+    customAllowedMenus: user.role === 'admin' ? null : (user.allowedMenus ?? null),
     createdAt: user.createdAt,
   };
 }
@@ -135,4 +145,20 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
     return;
   }
   next();
+}
+
+export function requireMenuAccess(menuId: NonAdminMenuId) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.auth) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (!hasMenuAccess(req.auth.user, menuId)) {
+      res.status(403).json({
+        error: `Menu "${menuId}" is disabled for your account by your workspace administrator.`,
+      });
+      return;
+    }
+    next();
+  };
 }

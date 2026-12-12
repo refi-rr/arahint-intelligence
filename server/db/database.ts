@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { config } from '../config.ts';
+import { DEFAULT_NON_ADMIN_MENUS, sanitizeNonAdminMenus } from '../lib/accessControl.ts';
 import { parseOpenWebUIPythonTool } from '../lib/pythonToolEngine.ts';
 import { chunkText } from '../lib/ragEngine.ts';
 import { computeDeterministicEmbedding768 } from '../services/gemini.ts';
@@ -18,6 +19,7 @@ import type {
   MessageGovernanceMeta,
   ModelParameters,
   ModelProfileRecord,
+  NonAdminMenuId,
   PersonalAccessTokenRecord,
   ProviderRecord,
   ProviderType,
@@ -233,6 +235,7 @@ export function getDb(): DatabaseSync {
   // Safe schema upgrades for pre-existing local SQLite databases
   ensureColumn(db, 'users', 'tenant_id', 'TEXT');
   ensureColumn(db, 'users', 'allowed_models_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'users', 'allowed_menus_json', 'TEXT');
   ensureColumn(db, 'tools', 'python_code', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'tools', 'python_entrypoint', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'tools', 'valves_json', "TEXT NOT NULL DEFAULT '{}'");
@@ -270,6 +273,22 @@ export function setAppSetting(key: string, value: unknown): void {
      VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
   ).run(key, JSON.stringify(value), now);
+}
+
+const NON_ADMIN_DEFAULT_MENUS_KEY = 'non_admin_default_menus';
+
+export function getDefaultNonAdminMenus(): NonAdminMenuId[] {
+  const stored = getAppSetting<unknown>(NON_ADMIN_DEFAULT_MENUS_KEY);
+  if (Array.isArray(stored)) {
+    return sanitizeNonAdminMenus(stored);
+  }
+  return [...DEFAULT_NON_ADMIN_MENUS];
+}
+
+export function setDefaultNonAdminMenus(menus: unknown): NonAdminMenuId[] {
+  const sanitized = sanitizeNonAdminMenus(menus);
+  setAppSetting(NON_ADMIN_DEFAULT_MENUS_KEY, sanitized);
+  return sanitized;
 }
 
 // --- Tenants ---
@@ -351,6 +370,15 @@ function mapUser(row: Record<string, unknown>): UserRecord {
   } catch {
     allowedModelIds = [];
   }
+  let allowedMenus: NonAdminMenuId[] | null = null;
+  if (row.allowed_menus_json !== null && row.allowed_menus_json !== undefined && String(row.allowed_menus_json).trim() !== '') {
+    try {
+      const parsed = JSON.parse(String(row.allowed_menus_json));
+      allowedMenus = Array.isArray(parsed) ? sanitizeNonAdminMenus(parsed) : null;
+    } catch {
+      allowedMenus = null;
+    }
+  }
   return {
     id: String(row.id),
     tenantId: row.tenant_id ? String(row.tenant_id) : null,
@@ -359,6 +387,7 @@ function mapUser(row: Record<string, unknown>): UserRecord {
     role: row.role as UserRole,
     passwordHash: String(row.password_hash),
     allowedModelIds,
+    allowedMenus,
     createdAt: String(row.created_at),
   };
 }
@@ -408,6 +437,7 @@ export function createUser(input: {
   passwordHash: string;
   tenantId?: string | null;
   allowedModelIds?: string[];
+  allowedMenus?: NonAdminMenuId[] | null;
   bootstrapWorkspace?: boolean;
 }): UserRecord {
   const db = getDb();
@@ -426,6 +456,11 @@ export function createUser(input: {
     tenantId = defaultTenant.id;
   }
 
+  const normalizedMenus =
+    input.role === 'admin' || !Array.isArray(input.allowedMenus)
+      ? null
+      : sanitizeNonAdminMenus(input.allowedMenus);
+
   const user: UserRecord = {
     id: crypto.randomUUID(),
     tenantId,
@@ -434,12 +469,13 @@ export function createUser(input: {
     role: input.role,
     passwordHash: input.passwordHash,
     allowedModelIds: Array.from(new Set(input.allowedModelIds || [])),
+    allowedMenus: normalizedMenus,
     createdAt: new Date().toISOString(),
   };
 
   db.prepare(
-    `INSERT INTO users (id, tenant_id, name, email, role, password_hash, allowed_models_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO users (id, tenant_id, name, email, role, password_hash, allowed_models_json, allowed_menus_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     user.id,
     user.tenantId,
@@ -448,6 +484,7 @@ export function createUser(input: {
     user.role,
     user.passwordHash,
     JSON.stringify(user.allowedModelIds),
+    user.allowedMenus ? JSON.stringify(user.allowedMenus) : null,
     user.createdAt
   );
 
@@ -474,6 +511,22 @@ export function updateUserAllowedModels(userId: string, allowedModelIds: string[
     userId
   );
   return { ...existing, allowedModelIds: deduped };
+}
+
+export function updateUserAllowedMenus(
+  userId: string,
+  allowedMenus: NonAdminMenuId[] | null
+): UserRecord | null {
+  const existing = findUserById(userId);
+  if (!existing) return null;
+  const normalized =
+    allowedMenus === null ? null : sanitizeNonAdminMenus(allowedMenus);
+  const db = getDb();
+  db.prepare('UPDATE users SET allowed_menus_json = ? WHERE id = ?').run(
+    normalized === null ? null : JSON.stringify(normalized),
+    userId
+  );
+  return { ...existing, allowedMenus: normalized };
 }
 
 // --- Personal Access Tokens ---
