@@ -1,0 +1,13 @@
+# Rust Forge (forgelib) configuration for Arahint Intelligence
+# Connects to the host PostgreSQL instance (zero additional database RAM overhead)
+
+[postgres]
+url = "${DATABASE_URL:-postgres://arahint:@host.docker.internal:5432/arahint}"
+max_connections = 8
+
+[queue]
+default_max_attempts = 3
+poll_interval_ms = 500
+
+[ratelimit]
+enabled = true
