@@ -5,7 +5,7 @@ use std::time::Instant;
 use async_stream::stream;
 use axum::extract::{Multipart, Path, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -500,7 +500,8 @@ async fn start_chat_completion(
     let bg_prompt = gr_in.sanitized_text.clone();
     let pii_count = pii_in.redaction_count as i32;
 
-    let (tx_ready, rx_ready) = tokio::sync::oneshot::channel();
+    let (tx_ready, rx_ready) =
+        tokio::sync::oneshot::channel::<tokio::sync::broadcast::Sender<SseJobEvent>>();
     let handle = tokio::spawn(async move {
         let tx = match rx_ready.await {
             Ok(t) => t,

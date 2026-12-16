@@ -1,5 +1,5 @@
 # Stage 1: Build optimized low-RAM Rust Forge + Axum binary (run in GitHub Actions CI, NOT on low-RAM VPS)
-FROM rust:1.83-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 WORKDIR /build
 

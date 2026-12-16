@@ -1,5 +1,5 @@
 use axum::extract::{Path, State};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
@@ -11,7 +11,7 @@ use crate::db::set_app_setting;
 use crate::error::AppResult;
 use crate::middleware::auth::AuthUser;
 use crate::services::governance::{
-    apply_pii_masking, evaluate_guardrails, get_kill_switch, KillSwitchState, KILL_SWITCH_KEY,
+    apply_pii_masking, evaluate_guardrails, get_kill_switch, KILL_SWITCH_KEY,
 };
 use crate::state::AppState;
 
