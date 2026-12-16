@@ -50,16 +50,17 @@ jobs:
     name: "2. SAST Code Scan (Semgrep)"
     needs: stage-1-secret-scan
     runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Run Semgrep SAST
-        uses: semgrep/semgrep-action@v1
-        with:
-          config: >-
-            p/security-audit
-            p/owasp-top-ten
+        run: |
+          semgrep scan \
+            --config p/security-audit \
+            --config p/owasp-top-ten
         env:
           SEMGREP_SEND_METRICS: "off"
 
