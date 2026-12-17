@@ -144,7 +144,7 @@ jobs:
               rm -f "$TMP_ENV"
               echo ">> Repaired unterminated quote in .env"
             fi
-            docker compose build
+            docker compose build --pull --build-arg OS_PATCH_DATE="$(date -u +%Y-%m-%d)"
             echo "PREV_COMMIT_HASH=$PREV"
             echo "NEW_COMMIT_HASH=$NEW"
 

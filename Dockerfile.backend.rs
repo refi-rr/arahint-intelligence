@@ -17,8 +17,10 @@ RUN touch src/main.rs && cargo build --release
 # Stage 2: Slim Debian runtime + Python 3 libraries for ephemeral OpenWebUI tool execution (~20-45 MB idle RSS)
 FROM debian:bookworm-slim
 
-RUN apt-get update \
-  && apt-get upgrade -y \
+ARG OS_PATCH_DATE=2026-12-16
+RUN echo "OS patch epoch: ${OS_PATCH_DATE}" \
+  && apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y \
   && apt-get install -y --no-install-recommends \
     ca-certificates curl \
     python3 python3-numpy python3-pandas python3-scipy python3-bs4 python3-lxml \
