@@ -28,8 +28,10 @@ import {
 } from '../lib/governanceEngine.ts';
 import { executePythonFunctionIsolated } from '../lib/pythonFunctionEngine.ts';
 import { buildRagPromptContext, shouldSkipRagForTrivialQuery } from '../lib/ragEngine.ts';
+import { shouldAttachNativeDataSources } from '../lib/streamParsers.ts';
 import {
   buildChatDataSourcesPromptBlock,
+  getEnabledDataSourceHints,
   getNativeDataConnectorTools,
 } from './dataIntentRouter.ts';
 import { generateGeminiEmbeddings } from './gemini.ts';
@@ -326,7 +328,7 @@ export function startBackgroundChatJob(params: StartBackgroundJobParams): string
   const syncProgressToDb = (force = false) => {
     if (runtime.status !== 'running') return;
     const now = Date.now();
-    if (!force && now - lastDbSyncAt < 450) return;
+    if (!force && now - lastDbSyncAt < 1000) return;
     lastDbSyncAt = now;
     try {
       updateChatJobProgressRecord(jobId, {
@@ -381,9 +383,18 @@ export function startBackgroundChatJob(params: StartBackgroundJobParams): string
         }
       }
 
-      // 2. Inject active Skills & connected Read-Only Data Sources catalog into system prompt
+      // 2. Inject active Skills & (only when relevant) connected Read-Only Data Sources catalog
       const skillsBlock = buildSkillsPromptBlock(params.mergedConfig.skillIds);
-      const dataSourcesBlock = buildChatDataSourcesPromptBlock();
+      const recentUserTexts = params.historyMessages
+        .filter((m) => m.role === 'user')
+        .slice(-2)
+        .map((m) => m.content);
+      const attachDataSources = shouldAttachNativeDataSources(
+        params.sanitizedUserPrompt,
+        recentUserTexts,
+        getEnabledDataSourceHints()
+      );
+      const dataSourcesBlock = attachDataSources ? buildChatDataSourcesPromptBlock() : '';
       let effectiveSystemPrompt = [
         params.mergedConfig.systemPrompt.trim(),
         skillsBlock.prompt,
@@ -460,7 +471,7 @@ export function startBackgroundChatJob(params: StartBackgroundJobParams): string
         syncProgressToDb(true);
       } else {
         const allTools = listAllTools();
-        const nativeDataTools = getNativeDataConnectorTools();
+        const nativeDataTools = attachDataSources ? getNativeDataConnectorTools() : [];
         const activeTools = [
           ...allTools.filter((t) => t.enabled && params.mergedConfig.toolIds.includes(t.id)),
           ...nativeDataTools,

@@ -5,6 +5,11 @@ import {
   extractDiscoveredModelIds,
 } from '../lib/providerUtils.ts';
 import { expandToolsForModelExecution } from '../lib/pythonToolEngine.ts';
+import {
+  parseAnthropicSseStream,
+  parseOllamaNdjsonStream,
+  parseOpenAISseStream,
+} from '../lib/streamParsers.ts';
 import { validateSafeExternalUrl } from '../lib/toolEngine.ts';
 import type {
   ChatAttachment,
@@ -299,34 +304,78 @@ async function runGeminiCompletion(params: RunCompletionParams): Promise<RunComp
   let lastUsage: CompletionUsage | undefined;
   let reasoningAccum = '';
 
-  // Up to 4 agentic tool-calling hops before final streamed response
+  // Up to 4 agentic tool-calling hops with real-time token & thought streaming on every hop
   for (let hop = 0; hop < 4; hop++) {
     throwIfAborted(params.signal);
-    if (declarations.length > 0) {
-      const response = await ai.models.generateContent({
-        model,
-        contents,
-        config,
-      });
-      throwIfAborted(params.signal);
+    const stream = await ai.models.generateContentStream({
+      model,
+      contents,
+      config,
+    });
 
-      lastUsage = extractGeminiUsage(response.usageMetadata) || lastUsage;
-      const thought = extractGeminiThoughts(response as never);
-      if (thought) {
-        reasoningAccum = [reasoningAccum, thought].filter(Boolean).join('\n\n');
+    let fullText = '';
+    const hopFunctionCalls: Array<{
+      id?: string;
+      name?: string;
+      args?: Record<string, unknown>;
+    }> = [];
+    const hopModelParts: Array<Record<string, unknown>> = [];
+
+    for await (const chunk of stream) {
+      throwIfAborted(params.signal);
+      lastUsage = extractGeminiUsage(chunk.usageMetadata) || lastUsage;
+
+      const rawParts = chunk.candidates?.[0]?.content?.parts;
+      if (Array.isArray(rawParts)) {
+        for (const p of rawParts) {
+          hopModelParts.push(p as Record<string, unknown>);
+        }
       }
 
-      const calls = response.functionCalls;
-      if (calls && calls.length > 0) {
-        const modelContent = response.candidates?.[0]?.content;
-        if (modelContent) {
-          contents.push(modelContent);
-        }
+      const thought = extractGeminiThoughts(chunk as never);
+      if (thought) {
+        reasoningAccum += (reasoningAccum ? '\n' : '') + thought;
+        params.callbacks.onReasoning?.(reasoningAccum);
+      }
 
-        const responseParts = [];
-        for (const call of calls) {
+      if (chunk.functionCalls && chunk.functionCalls.length > 0) {
+        for (const fc of chunk.functionCalls) {
+          hopFunctionCalls.push({
+            id: fc.id,
+            name: fc.name,
+            args: (fc.args as Record<string, unknown>) || {},
+          });
+        }
+      }
+
+      const delta = chunk.text || '';
+      if (delta) {
+        fullText += delta;
+        params.callbacks.onDelta(delta);
+      }
+    }
+
+    if (hopFunctionCalls.length > 0) {
+      if (hopModelParts.length > 0) {
+        contents.push({ role: 'model', parts: hopModelParts as never });
+      } else {
+        contents.push({
+          role: 'model',
+          parts: hopFunctionCalls.map((call) => ({
+            functionCall: {
+              id: call.id,
+              name: call.name || 'unknown',
+              args: call.args || {},
+            },
+          })) as never,
+        });
+      }
+
+      // Execute independent tool calls in parallel for much lower multi-tool latency
+      const executed = await Promise.all(
+        hopFunctionCalls.map(async (call) => {
           const tool = params.tools.find((t) => t.name === call.name);
-          const args = (call.args as Record<string, unknown>) || {};
+          const args = call.args || {};
           const trace = tool
             ? await executeToolDefinition({
                 tool,
@@ -342,56 +391,27 @@ async function runGeminiCompletion(params: RunCompletionParams): Promise<RunComp
                 durationMs: 0,
                 status: 'error' as const,
               };
-
-          toolTraces.push(trace);
           params.callbacks.onToolCall(trace);
+          return { call, trace };
+        })
+      );
 
-          responseParts.push({
-            functionResponse: {
-              id: call.id,
-              name: call.name || 'unknown',
-              response: { result: compactToolResultForModel(trace.result) },
-            },
-          });
-        }
-
-        contents.push({ role: 'user', parts: responseParts });
-        continue;
+      const responseParts = [];
+      for (const { call, trace } of executed) {
+        toolTraces.push(trace);
+        responseParts.push({
+          functionResponse: {
+            id: call.id,
+            name: call.name || 'unknown',
+            response: { result: compactToolResultForModel(trace.result) },
+          },
+        });
       }
 
-      const finalText = response.text || '';
-      if (reasoningAccum) params.callbacks.onReasoning?.(reasoningAccum);
-      if (finalText) {
-        params.callbacks.onDelta(finalText);
-      }
-      return {
-        content: finalText,
-        reasoning: reasoningAccum || undefined,
-        toolCalls: toolTraces,
-        usage: lastUsage,
-      };
+      contents.push({ role: 'user', parts: responseParts });
+      continue;
     }
 
-    // No tools attached: stream directly token by token
-    const stream = await ai.models.generateContentStream({
-      model,
-      contents,
-      config,
-    });
-    let fullText = '';
-    for await (const chunk of stream) {
-      throwIfAborted(params.signal);
-      lastUsage = extractGeminiUsage(chunk.usageMetadata) || lastUsage;
-      const thought = extractGeminiThoughts(chunk as never);
-      if (thought) {
-        reasoningAccum += (reasoningAccum ? '\n' : '') + thought;
-      }
-      const delta = chunk.text || '';
-      if (delta) {
-        fullText += delta;
-        params.callbacks.onDelta(delta);
-      }
-    }
     if (reasoningAccum) params.callbacks.onReasoning?.(reasoningAccum);
     return {
       content: fullText,
@@ -401,19 +421,34 @@ async function runGeminiCompletion(params: RunCompletionParams): Promise<RunComp
     };
   }
 
-  // Fallback final turn if tool hops exhausted
+  // Fallback final turn if tool hops exhausted (streamed)
   const finalConfig = buildGeminiConfig(params, []);
-  const finalResp = await ai.models.generateContent({
+  if (params.signal) {
+    finalConfig.abortSignal = params.signal;
+  }
+  const finalStream = await ai.models.generateContentStream({
     model,
     contents,
     config: finalConfig,
   });
-  lastUsage = extractGeminiUsage(finalResp.usageMetadata) || lastUsage;
-  const text = finalResp.text || '';
+  let finalText = '';
+  for await (const chunk of finalStream) {
+    throwIfAborted(params.signal);
+    lastUsage = extractGeminiUsage(chunk.usageMetadata) || lastUsage;
+    const thought = extractGeminiThoughts(chunk as never);
+    if (thought) {
+      reasoningAccum += (reasoningAccum ? '\n' : '') + thought;
+      params.callbacks.onReasoning?.(reasoningAccum);
+    }
+    const delta = chunk.text || '';
+    if (delta) {
+      finalText += delta;
+      params.callbacks.onDelta(delta);
+    }
+  }
   if (reasoningAccum) params.callbacks.onReasoning?.(reasoningAccum);
-  if (text) params.callbacks.onDelta(text);
   return {
-    content: text,
+    content: finalText,
     reasoning: reasoningAccum || undefined,
     toolCalls: toolTraces,
     usage: lastUsage,
@@ -492,93 +527,163 @@ async function runOpenAICompatibleCompletion(
   }
 
   const toolTraces: ToolCallTrace[] = [];
+  let reasoningAccum = '';
+  let lastUsage: CompletionUsage | undefined;
+  let supportsStreamOptions = true;
 
   for (let hop = 0; hop < 4; hop++) {
     throwIfAborted(params.signal);
-    const resp = await fetch(endpoint, {
+
+    const buildPayload = (includeStreamOpts: boolean) => ({
+      ...extraBody,
+      model: params.modelId,
+      messages,
+      tools: openAiTools.length > 0 ? openAiTools : undefined,
+      stream: true,
+      ...(includeStreamOpts ? { stream_options: { include_usage: true } } : {}),
+    });
+
+    let resp = await fetch(endpoint, {
       method: 'POST',
       headers,
       signal: params.signal,
-      body: JSON.stringify({
-        ...extraBody,
-        model: params.modelId,
-        messages,
-        tools: openAiTools.length > 0 ? openAiTools : undefined,
-        stream: false,
-      }),
+      body: JSON.stringify(buildPayload(supportsStreamOptions)),
     });
+
+    if (!resp.ok && supportsStreamOptions && (resp.status === 400 || resp.status === 422)) {
+      const errText = await resp.text();
+      if (/stream_options/i.test(errText)) {
+        supportsStreamOptions = false;
+        resp = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          signal: params.signal,
+          body: JSON.stringify(buildPayload(false)),
+        });
+      } else {
+        throw new Error(`OpenAI-compatible endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
+      }
+    }
 
     if (!resp.ok) {
       const errText = await resp.text();
       throw new Error(`OpenAI-compatible endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
     }
 
-    const data = (await resp.json()) as {
-      usage?: {
-        prompt_tokens?: number;
-        completion_tokens?: number;
-        total_tokens?: number;
-      };
-      choices?: Array<{
-        message?: {
-          content?: string | null;
-          reasoning_content?: string | null;
-          reasoning?: string | null;
-          tool_calls?: Array<{
-            id: string;
-            function: { name: string; arguments: string };
-          }>;
-        };
-      }>;
-    };
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    let hopContent = '';
+    let hopReasoning = '';
+    let hopToolCalls: Array<{ id: string; function: { name: string; arguments: string } }> = [];
 
-    const usage: CompletionUsage | undefined = data.usage
-      ? {
+    if (resp.body && !contentType.includes('application/json')) {
+      const prefixReasoning = reasoningAccum;
+      const streamed = await parseOpenAISseStream(
+        resp.body,
+        {
+          onDelta: (delta) => params.callbacks.onDelta(delta),
+          onReasoning: (r) => {
+            const combined = [prefixReasoning, r].filter(Boolean).join('\n\n');
+            if (combined) params.callbacks.onReasoning?.(combined);
+          },
+        },
+        params.signal
+      );
+      hopContent = streamed.content;
+      hopReasoning = streamed.reasoning;
+      if (streamed.usage) lastUsage = streamed.usage;
+      hopToolCalls = streamed.toolCalls.map((tc) => ({
+        id: tc.id,
+        function: { name: tc.name, arguments: tc.argumentsText },
+      }));
+    } else {
+      // Fallback if upstream server ignores stream:true and returns a standard JSON object
+      const data = (await resp.json()) as {
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
+        choices?: Array<{
+          message?: {
+            content?: string | null;
+            reasoning_content?: string | null;
+            reasoning?: string | null;
+            tool_calls?: Array<{
+              id: string;
+              function: { name: string; arguments: string };
+            }>;
+          };
+        }>;
+      };
+      if (data.usage) {
+        lastUsage = {
           promptTokens: Number(data.usage.prompt_tokens || 0),
           completionTokens: Number(data.usage.completion_tokens || 0),
           totalTokens: Number(
             data.usage.total_tokens ||
               Number(data.usage.prompt_tokens || 0) + Number(data.usage.completion_tokens || 0)
           ),
-        }
-      : undefined;
+        };
+      }
+      const msg = data.choices?.[0]?.message;
+      const parsedThink = extractThinkBlocks(msg?.content || '');
+      hopContent = parsedThink.content;
+      hopReasoning = [msg?.reasoning_content || msg?.reasoning || '', parsedThink.reasoning]
+        .filter(Boolean)
+        .join('\n\n');
+      hopToolCalls = msg?.tool_calls || [];
+      if (hopReasoning) {
+        const combined = [reasoningAccum, hopReasoning].filter(Boolean).join('\n\n');
+        params.callbacks.onReasoning?.(combined);
+      }
+      if (hopContent && hopToolCalls.length === 0) {
+        params.callbacks.onDelta(hopContent);
+      }
+    }
 
-    const msg = data.choices?.[0]?.message;
-    if (msg?.tool_calls && msg.tool_calls.length > 0) {
+    if (hopReasoning) {
+      reasoningAccum = [reasoningAccum, hopReasoning].filter(Boolean).join('\n\n');
+    }
+
+    if (hopToolCalls.length > 0) {
       messages.push({
         role: 'assistant',
-        content: msg.content || '',
-        tool_calls: msg.tool_calls,
+        content: hopContent || '',
+        tool_calls: hopToolCalls,
       });
 
-      for (const tc of msg.tool_calls) {
-        const tool = params.tools.find((t) => t.name === tc.function.name);
-        let parsedArgs: Record<string, unknown> = {};
-        try {
-          parsedArgs = JSON.parse(tc.function.arguments || '{}');
-        } catch {
-          parsedArgs = {};
-        }
+      const executed = await Promise.all(
+        hopToolCalls.map(async (tc) => {
+          const tool = params.tools.find((t) => t.name === tc.function.name);
+          let parsedArgs: Record<string, unknown> = {};
+          try {
+            parsedArgs = JSON.parse(tc.function.arguments || '{}');
+          } catch {
+            parsedArgs = {};
+          }
 
-        const trace = tool
-          ? await executeToolDefinition({
-              tool,
-              args: parsedArgs,
-              userId: params.userId,
-              collectionIds: params.collectionIds,
-            })
-          : {
-              id: tc.id,
-              name: tc.function.name,
-              args: parsedArgs,
-              result: { error: `Tool "${tc.function.name}" is not enabled.` },
-              durationMs: 0,
-              status: 'error' as const,
-            };
+          const trace = tool
+            ? await executeToolDefinition({
+                tool,
+                args: parsedArgs,
+                userId: params.userId,
+                collectionIds: params.collectionIds,
+              })
+            : {
+                id: tc.id,
+                name: tc.function.name,
+                args: parsedArgs,
+                result: { error: `Tool "${tc.function.name}" is not enabled.` },
+                durationMs: 0,
+                status: 'error' as const,
+              };
+          params.callbacks.onToolCall(trace);
+          return { tc, trace };
+        })
+      );
 
+      for (const { tc, trace } of executed) {
         toolTraces.push(trace);
-        params.callbacks.onToolCall(trace);
-
         messages.push({
           role: 'tool',
           tool_call_id: tc.id,
@@ -588,23 +693,21 @@ async function runOpenAICompatibleCompletion(
       continue;
     }
 
-    const parsedThink = extractThinkBlocks(msg?.content || '');
-    const reasoning = [msg?.reasoning_content || msg?.reasoning || '', parsedThink.reasoning]
-      .filter(Boolean)
-      .join('\n\n');
-    const text = parsedThink.content;
-
-    if (reasoning) params.callbacks.onReasoning?.(reasoning);
-    if (text) params.callbacks.onDelta(text);
+    if (reasoningAccum) params.callbacks.onReasoning?.(reasoningAccum);
     return {
-      content: text,
-      reasoning: reasoning || undefined,
+      content: hopContent,
+      reasoning: reasoningAccum || undefined,
       toolCalls: toolTraces,
-      usage,
+      usage: lastUsage,
     };
   }
 
-  return { content: '', toolCalls: toolTraces };
+  return {
+    content: '',
+    reasoning: reasoningAccum || undefined,
+    toolCalls: toolTraces,
+    usage: lastUsage,
+  };
 }
 
 async function runOllamaCompletion(params: RunCompletionParams): Promise<RunCompletionResult> {
@@ -666,7 +769,7 @@ async function runOllamaCompletion(params: RunCompletionParams): Promise<RunComp
       model: params.modelId,
       messages,
       tools: ollamaTools.length > 0 ? ollamaTools : undefined,
-      stream: false,
+      stream: true,
     };
     if (Object.keys(options).length > 0) body.options = options;
     if (mp?.reasoningEffort && mp.reasoningEffort !== 'off') {
@@ -685,58 +788,69 @@ async function runOllamaCompletion(params: RunCompletionParams): Promise<RunComp
       throw new Error(`Ollama endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
     }
 
-    const data = (await resp.json()) as {
-      prompt_eval_count?: number;
-      eval_count?: number;
-      message?: {
-        content?: string;
-        thinking?: string;
-        tool_calls?: Array<{ function: { name: string; arguments: Record<string, unknown> } }>;
-      };
-    };
+    let hopContent = '';
+    let hopReasoning = '';
+    let hopToolCalls: Array<{ function: { name: string; arguments: Record<string, unknown> } }> = [];
 
-    if (typeof data.prompt_eval_count === 'number' || typeof data.eval_count === 'number') {
-      lastUsage = {
-        promptTokens: Number(data.prompt_eval_count || 0),
-        completionTokens: Number(data.eval_count || 0),
-        totalTokens: Number(data.prompt_eval_count || 0) + Number(data.eval_count || 0),
-      };
+    if (resp.body) {
+      const prefixReasoning = reasoningAccum;
+      const streamed = await parseOllamaNdjsonStream(
+        resp.body,
+        {
+          onDelta: (delta) => params.callbacks.onDelta(delta),
+          onReasoning: (r) => {
+            const combined = [prefixReasoning, r].filter(Boolean).join('\n\n');
+            if (combined) params.callbacks.onReasoning?.(combined);
+          },
+        },
+        params.signal
+      );
+      hopContent = streamed.content;
+      hopReasoning = streamed.reasoning;
+      hopToolCalls = streamed.toolCalls;
+      if (streamed.usage) lastUsage = streamed.usage;
     }
 
-    if (data.message?.thinking) {
-      reasoningAccum = [reasoningAccum, data.message.thinking].filter(Boolean).join('\n\n');
+    if (hopReasoning) {
+      reasoningAccum = [reasoningAccum, hopReasoning].filter(Boolean).join('\n\n');
     }
 
-    if (data.message?.tool_calls && data.message.tool_calls.length > 0) {
+    if (hopToolCalls.length > 0) {
       messages.push({
         role: 'assistant',
-        content: data.message.content || '',
-        tool_calls: data.message.tool_calls,
+        content: hopContent || '',
+        tool_calls: hopToolCalls,
       });
 
-      for (const tc of data.message.tool_calls) {
-        const tool = params.tools.find((t) => t.name === tc.function.name);
-        const args =
-          tc.function.arguments && typeof tc.function.arguments === 'object'
-            ? tc.function.arguments
-            : {};
-        const trace = tool
-          ? await executeToolDefinition({
-              tool,
-              args,
-              userId: params.userId,
-              collectionIds: params.collectionIds,
-            })
-          : {
-              id: `ollama-${hop}-${tc.function.name}`,
-              name: tc.function.name,
-              args,
-              result: { error: `Tool "${tc.function.name}" is not enabled.` },
-              durationMs: 0,
-              status: 'error' as const,
-            };
+      const executed = await Promise.all(
+        hopToolCalls.map(async (tc) => {
+          const tool = params.tools.find((t) => t.name === tc.function.name);
+          const args =
+            tc.function.arguments && typeof tc.function.arguments === 'object'
+              ? tc.function.arguments
+              : {};
+          const trace = tool
+            ? await executeToolDefinition({
+                tool,
+                args,
+                userId: params.userId,
+                collectionIds: params.collectionIds,
+              })
+            : {
+                id: `ollama-${hop}-${tc.function.name}`,
+                name: tc.function.name,
+                args,
+                result: { error: `Tool "${tc.function.name}" is not enabled.` },
+                durationMs: 0,
+                status: 'error' as const,
+              };
+          params.callbacks.onToolCall(trace);
+          return { tc, trace };
+        })
+      );
+
+      for (const { tc, trace } of executed) {
         toolTraces.push(trace);
-        params.callbacks.onToolCall(trace);
         messages.push({
           role: 'tool',
           tool_name: tc.function.name,
@@ -746,15 +860,10 @@ async function runOllamaCompletion(params: RunCompletionParams): Promise<RunComp
       continue;
     }
 
-    const parsedThink = extractThinkBlocks(data.message?.content || '');
-    const reasoning = [reasoningAccum, parsedThink.reasoning].filter(Boolean).join('\n\n');
-    const text = parsedThink.content;
-
-    if (reasoning) params.callbacks.onReasoning?.(reasoning);
-    if (text) params.callbacks.onDelta(text);
+    if (reasoningAccum) params.callbacks.onReasoning?.(reasoningAccum);
     return {
-      content: text,
-      reasoning: reasoning || undefined,
+      content: hopContent,
+      reasoning: reasoningAccum || undefined,
       toolCalls: toolTraces,
       usage: lastUsage,
     };
@@ -841,6 +950,7 @@ async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunC
       max_tokens: budget && budget >= maxTokens ? budget + 1024 : maxTokens,
       system: params.systemPrompt || undefined,
       messages: anthropicMessages,
+      stream: true,
       ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
     };
 
@@ -860,31 +970,64 @@ async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunC
       throw new Error(`Anthropic endpoint error (${resp.status}): ${errText.slice(0, 300)}`);
     }
 
-    const data = (await resp.json()) as {
-      usage?: { input_tokens?: number; output_tokens?: number };
-      content?: Array<{
-        type: string;
-        text?: string;
-        thinking?: string;
-        id?: string;
-        name?: string;
-        input?: Record<string, unknown>;
-      }>;
-    };
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    let blocks: Array<{
+      type: string;
+      text?: string;
+      thinking?: string;
+      id?: string;
+      name?: string;
+      input?: Record<string, unknown>;
+    }> = [];
+    let hopText = '';
+    let hopThinking = '';
 
-    if (data.usage) {
-      lastUsage = {
-        promptTokens: Number(data.usage.input_tokens || 0),
-        completionTokens: Number(data.usage.output_tokens || 0),
-        totalTokens: Number(data.usage.input_tokens || 0) + Number(data.usage.output_tokens || 0),
+    if (resp.body && !contentType.includes('application/json')) {
+      const prefixReasoning = reasoningAccum;
+      const streamed = await parseAnthropicSseStream(
+        resp.body,
+        {
+          onDelta: (delta) => params.callbacks.onDelta(delta),
+          onReasoning: (r) => {
+            const combined = [prefixReasoning, r].filter(Boolean).join('\n\n');
+            if (combined) params.callbacks.onReasoning?.(combined);
+          },
+        },
+        params.signal
+      );
+      blocks = streamed.blocks;
+      hopText = streamed.content;
+      hopThinking = streamed.reasoning;
+      if (streamed.usage) lastUsage = streamed.usage;
+    } else {
+      const data = (await resp.json()) as {
+        usage?: { input_tokens?: number; output_tokens?: number };
+        content?: typeof blocks;
       };
+      if (data.usage) {
+        lastUsage = {
+          promptTokens: Number(data.usage.input_tokens || 0),
+          completionTokens: Number(data.usage.output_tokens || 0),
+          totalTokens: Number(data.usage.input_tokens || 0) + Number(data.usage.output_tokens || 0),
+        };
+      }
+      blocks = data.content || [];
+      hopThinking = blocks
+        .filter((b) => b.type === 'thinking' && b.thinking)
+        .map((b) => b.thinking!)
+        .join('\n\n');
+      hopText = blocks
+        .filter((b) => b.type === 'text' && b.text)
+        .map((b) => b.text!)
+        .join('\n');
+      if (hopThinking) {
+        params.callbacks.onReasoning?.([reasoningAccum, hopThinking].filter(Boolean).join('\n\n'));
+      }
+      if (hopText && !blocks.some((b) => b.type === 'tool_use')) {
+        params.callbacks.onDelta(hopText);
+      }
     }
 
-    const blocks = data.content || [];
-    const hopThinking = blocks
-      .filter((b) => b.type === 'thinking' && b.thinking)
-      .map((b) => b.thinking!)
-      .join('\n\n');
     if (hopThinking) {
       reasoningAccum = [reasoningAccum, hopThinking].filter(Boolean).join('\n\n');
     }
@@ -892,27 +1035,33 @@ async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunC
     const toolUses = blocks.filter((b) => b.type === 'tool_use' && b.name && b.id);
     if (toolUses.length > 0) {
       anthropicMessages.push({ role: 'assistant', content: blocks });
+      const executed = await Promise.all(
+        toolUses.map(async (tu) => {
+          const tool = params.tools.find((t) => t.name === tu.name);
+          const args = tu.input && typeof tu.input === 'object' ? tu.input : {};
+          const trace = tool
+            ? await executeToolDefinition({
+                tool,
+                args,
+                userId: params.userId,
+                collectionIds: params.collectionIds,
+              })
+            : {
+                id: tu.id!,
+                name: tu.name!,
+                args,
+                result: { error: `Tool "${tu.name}" is not enabled.` },
+                durationMs: 0,
+                status: 'error' as const,
+              };
+          params.callbacks.onToolCall(trace);
+          return { tu, trace };
+        })
+      );
+
       const toolResultBlocks: Array<Record<string, unknown>> = [];
-      for (const tu of toolUses) {
-        const tool = params.tools.find((t) => t.name === tu.name);
-        const args = tu.input && typeof tu.input === 'object' ? tu.input : {};
-        const trace = tool
-          ? await executeToolDefinition({
-              tool,
-              args,
-              userId: params.userId,
-              collectionIds: params.collectionIds,
-            })
-          : {
-              id: tu.id!,
-              name: tu.name!,
-              args,
-              result: { error: `Tool "${tu.name}" is not enabled.` },
-              durationMs: 0,
-              status: 'error' as const,
-            };
+      for (const { tu, trace } of executed) {
         toolTraces.push(trace);
-        params.callbacks.onToolCall(trace);
         toolResultBlocks.push({
           type: 'tool_result',
           tool_use_id: tu.id!,
@@ -924,15 +1073,9 @@ async function runAnthropicCompletion(params: RunCompletionParams): Promise<RunC
       continue;
     }
 
-    const text = blocks
-      .filter((b) => b.type === 'text' && b.text)
-      .map((b) => b.text!)
-      .join('\n');
-
     if (reasoningAccum) params.callbacks.onReasoning?.(reasoningAccum);
-    if (text) params.callbacks.onDelta(text);
     return {
-      content: text,
+      content: hopText,
       reasoning: reasoningAccum || undefined,
       toolCalls: toolTraces,
       usage: lastUsage,

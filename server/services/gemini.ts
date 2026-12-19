@@ -164,15 +164,21 @@ export async function generateGeminiEmbeddings(texts: string[]): Promise<(number
   }
 
   if (hasGeminiServerKey()) {
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
       const ai = getGeminiClient();
-      const result = await ai.models.embedContent({
-        model: 'gemini-embedding-001',
-        contents: uncachedTexts,
-        config: {
-          outputDimensionality: EMBEDDING_DIMENSION,
-        },
-      });
+      const result = await Promise.race([
+        ai.models.embedContent({
+          model: 'gemini-embedding-001',
+          contents: uncachedTexts,
+          config: {
+            outputDimensionality: EMBEDDING_DIMENSION,
+          },
+        }),
+        new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => reject(new Error('Embedding request timed out')), 2500);
+        }),
+      ]);
       const embeddings = result.embeddings || [];
       for (let j = 0; j < uncachedIndices.length; j++) {
         const targetIdx = uncachedIndices[j];
@@ -187,6 +193,8 @@ export async function generateGeminiEmbeddings(texts: string[]): Promise<(number
       return results;
     } catch {
       // Fall through to deterministic 768-d local vector projection
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
     }
   }
 

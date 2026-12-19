@@ -48,6 +48,8 @@ let activePoolSignature = '';
 let schemaInitialized = false;
 let lastPgVectorReady = false;
 let lastIndexedCount = 0;
+let pgFailureCooldownUntil = 0;
+const PG_FAILURE_COOLDOWN_MS = 60_000;
 
 export function getEffectivePgVectorConfig(): StoredPgVectorConfig {
   const saved = getAppSetting<StoredPgVectorConfig>(PGVECTOR_SETTING_KEY);
@@ -83,10 +85,11 @@ function getPool(cfg: StoredPgVectorConfig): pg.Pool {
     ssl: cfg.ssl ? { rejectUnauthorized: false } : false,
     max: 10,
     idleTimeoutMillis: 15000,
-    connectionTimeoutMillis: 3500,
+    connectionTimeoutMillis: 1500,
   });
   activePoolSignature = sig;
   schemaInitialized = false;
+  pgFailureCooldownUntil = 0;
   return activePool;
 }
 
@@ -98,11 +101,21 @@ function toVectorLiteral(vec: number[]): string {
   return `[${normalized.map((v) => (Number.isFinite(v) ? Number(v.toFixed(6)) : 0)).join(',')}]`;
 }
 
-export async function ensurePgVectorSchema(): Promise<boolean> {
+export async function ensurePgVectorSchema(options?: { forceRecheck?: boolean }): Promise<boolean> {
   const cfg = getEffectivePgVectorConfig();
   if (!cfg.enabled || !cfg.host || !cfg.user) {
     lastPgVectorReady = false;
     return false;
+  }
+
+  const sig = `${cfg.host}:${cfg.port}/${cfg.database}:${cfg.user}:${cfg.ssl}`;
+  if (!options?.forceRecheck) {
+    if (schemaInitialized && lastPgVectorReady && activePool && activePoolSignature === sig) {
+      return true;
+    }
+    if (Date.now() < pgFailureCooldownUntil && activePoolSignature === sig) {
+      return false;
+    }
   }
 
   try {
@@ -145,9 +158,11 @@ export async function ensurePgVectorSchema(): Promise<boolean> {
     );
     lastIndexedCount = Number(countRes.rows[0]?.cnt || 0);
     lastPgVectorReady = true;
+    pgFailureCooldownUntil = 0;
     return true;
   } catch {
     lastPgVectorReady = false;
+    pgFailureCooldownUntil = Date.now() + PG_FAILURE_COOLDOWN_MS;
     return false;
   }
 }
@@ -513,7 +528,8 @@ export async function testPgVectorConnection(): Promise<{
       `SELECT version() AS version,
               (SELECT extversion FROM pg_extension WHERE extname = 'vector') AS extversion`
     );
-    await ensurePgVectorSchema();
+    pgFailureCooldownUntil = 0;
+    await ensurePgVectorSchema({ forceRecheck: true });
     const row = verRes.rows[0];
     return {
       ok: true,

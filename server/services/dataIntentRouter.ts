@@ -291,6 +291,21 @@ export async function runSmartDataQuery(params: {
   };
 }
 
+export function getEnabledDataSourceHints(): string[] {
+  const sources = listDataSources().filter((s) => s.enabled);
+  const hints: string[] = [];
+  for (const s of sources) {
+    if (s.name) hints.push(s.name);
+    for (const tag of s.tags || []) {
+      if (tag) hints.push(tag);
+    }
+    for (const t of s.tables || []) {
+      if (t.name) hints.push(t.name);
+    }
+  }
+  return hints;
+}
+
 /**
  * Generates compact system prompt context describing all active Read-Only Databases & APIs
  * so any Chat LLM can define user intent and call the right read-only data tool automatically.

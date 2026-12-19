@@ -212,8 +212,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   }, [chat?.id]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, streamingContent, streamingTools.length]);
+    bottomRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
+  }, [messages.length, streamingContent, streamingReasoning, streamingTools.length, streaming]);
 
   useEffect(() => {
     if (!lightboxImage) return;
